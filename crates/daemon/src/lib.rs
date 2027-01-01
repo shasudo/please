@@ -4,4 +4,4 @@
 
 pub mod daemon;
 
-pub use daemon::{Daemon, StartError};
+pub use daemon::{Daemon, ExecError, FileReadReport, StartError, VERIFY_TIMEOUT_MS};

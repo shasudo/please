@@ -8,6 +8,7 @@
 
 use please_core::registry::{Capability, CapabilityRegistry, PermissionScope, RegistryError};
 use please_core::{Platform, RiskLevel, VerificationStatus};
+use please_fs::FsError;
 use please_operations::operation::{LifecycleError, Operation, OperationId};
 use please_operations::state::OperationState;
 use please_security::approval::ApprovalSet;
@@ -15,6 +16,7 @@ use please_security::audit::AuditLog;
 use please_security::engine::{authorize, Decision};
 use please_security::policy::AccessPolicy;
 use please_verification::check::Check;
+use please_verification::check::{FileContentsEqual, PathExists};
 use please_verification::verification::{verify_with_timeout, VerificationReport};
 
 /// Failures when accepting a new operation.
@@ -28,6 +30,45 @@ pub enum StartError {
     Lifecycle(#[from] LifecycleError),
 }
 
+/// Failures when running an operation end to end.
+#[derive(Debug, thiserror::Error)]
+pub enum ExecError {
+    /// The operation could not start.
+    #[error(transparent)]
+    Start(#[from] StartError),
+    /// The agent lacks scopes. Never overridable by approval.
+    #[error("denied: missing scopes")]
+    Denied { missing: Vec<PermissionScope> },
+    /// Scopes check out, but risk requires an explicit approval first.
+    #[error("explicit approval required")]
+    NeedsApproval,
+    /// Execution itself failed.
+    #[error(transparent)]
+    Fs(#[from] FsError),
+    /// Post-execution checks did not verify the outcome.
+    #[error("unverified outcome: {status:?}")]
+    Unverified { status: VerificationStatus },
+    /// A lifecycle step failed (programmer error; the walk is fixed).
+    #[error(transparent)]
+    Lifecycle(#[from] LifecycleError),
+}
+
+/// What a verified `filesystem.read` observed.
+#[derive(Debug, Clone)]
+pub struct FileReadReport {
+    /// Canonical path that was actually read.
+    pub path: std::path::PathBuf,
+    /// Bytes read.
+    pub len: u64,
+    /// File contents.
+    pub content: String,
+    /// Post-read verification evidence.
+    pub verification: VerificationReport,
+}
+
+/// Budget for post-read verification checks.
+pub const VERIFY_TIMEOUT_MS: u64 = 5_000;
+
 /// The local daemon: registry owner and request router.
 #[derive(Debug)]
 pub struct Daemon {
@@ -37,21 +78,41 @@ pub struct Daemon {
 impl Daemon {
     /// Build a daemon with the compiled-in capabilities.
     ///
-    /// `system.info` is the first: read-only OS inspection, macOS only.
+    /// Read-only inspection first: `system.info`, `filesystem.inspect`,
+    /// `filesystem.read`. All macOS only for v0.1.
     #[must_use]
     pub fn new() -> Self {
-        let system_info = Capability::new(
-            "system.info",
-            "Inspect OS version, architecture, and permissions.",
-            vec![PermissionScope::SystemRead],
-            RiskLevel::ReadOnly,
-            vec![Platform::MacOs],
-        )
-        .expect("built-in capability names are valid");
+        let built_ins = [
+            (
+                "system.info",
+                "Inspect OS version, architecture, and permissions.",
+                vec![PermissionScope::SystemRead],
+            ),
+            (
+                "filesystem.inspect",
+                "Resolve a path and report its metadata.",
+                vec![PermissionScope::FilesystemRead],
+            ),
+            (
+                "filesystem.read",
+                "Read a UTF-8 file with a byte limit.",
+                vec![PermissionScope::FilesystemRead],
+            ),
+        ];
         let mut registry = CapabilityRegistry::new();
-        registry
-            .register(system_info)
-            .expect("built-in capability registers once");
+        for (name, description, permissions) in built_ins {
+            let capability = Capability::new(
+                name,
+                description,
+                permissions,
+                RiskLevel::ReadOnly,
+                vec![Platform::MacOs],
+            )
+            .expect("built-in capability names are valid");
+            registry
+                .register(capability)
+                .expect("built-in capability registers once");
+        }
         Self { registry }
     }
 
@@ -132,6 +193,106 @@ impl Daemon {
         verify_with_timeout(checks, timeout_ms)
     }
 
+    /// Run `filesystem.read` end to end: authorize, execute, verify, audit.
+    ///
+    /// This is the pipeline every capability will follow. Read-only, so no
+    /// approval step: scopes alone decide, and the byte limit caps memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] for unknown capabilities, denied scopes,
+    /// filesystem failures, or a verification mismatch after the read.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_file(
+        &self,
+        policy: &AccessPolicy,
+        approvals: &ApprovalSet,
+        audit: &mut AuditLog,
+        actor: &str,
+        path: &std::path::Path,
+        limit_bytes: u64,
+        now_secs: u64,
+    ) -> Result<FileReadReport, ExecError> {
+        const NAME: &str = "filesystem.read";
+        let mut operation = self.start_operation(
+            OperationId::new_unique(),
+            NAME,
+            serde_json::json!({"path": path}),
+            actor,
+            now_secs,
+        )?;
+
+        let decision = self
+            .authorize(policy, approvals, NAME, now_secs)
+            .map_err(StartError::from)?;
+        match decision {
+            Decision::Deny { missing } => {
+                operation.transition(OperationState::Rejected, now_secs)?;
+                let scopes: Vec<&str> = missing.iter().map(|s| s.as_str()).collect();
+                audit.record(
+                    actor,
+                    NAME,
+                    "deny",
+                    &format!("missing scopes: {}", scopes.join(", ")),
+                );
+                return Err(ExecError::Denied { missing });
+            }
+            Decision::NeedsApproval => {
+                operation.transition(OperationState::ApprovalPending, now_secs)?;
+                audit.record(actor, NAME, "needs_approval", "explicit approval required");
+                return Err(ExecError::NeedsApproval);
+            }
+            Decision::Allow => {}
+        }
+        audit.record(actor, NAME, "allow", "scopes covered");
+
+        operation.transition(OperationState::Authorized, now_secs)?;
+        operation.transition(OperationState::Executing, now_secs)?;
+        let content = match please_fs::read_text(path, limit_bytes) {
+            Ok(content) => content,
+            Err(e) => {
+                operation.transition(OperationState::Failed, now_secs)?;
+                audit.record(actor, NAME, "failed", &e.to_string());
+                return Err(ExecError::Fs(e));
+            }
+        };
+
+        operation.transition(OperationState::Verifying, now_secs)?;
+        let canonical = please_fs::inspect(path)
+            .expect("path resolved seconds ago")
+            .path;
+        let exists = PathExists::new(&canonical);
+        let contents = FileContentsEqual::new(&canonical, &content);
+        let checks: [&dyn Check; 2] = [&exists, &contents];
+        let verification = self.verify(&checks, VERIFY_TIMEOUT_MS);
+        if verification.status != VerificationStatus::Verified {
+            operation.transition(OperationState::Failed, now_secs)?;
+            audit.record(
+                actor,
+                NAME,
+                "failed",
+                &format!("verification: {:?}", verification.status),
+            );
+            return Err(ExecError::Unverified {
+                status: verification.status,
+            });
+        }
+        operation.transition(OperationState::Verified, now_secs)?;
+        audit.record(
+            actor,
+            NAME,
+            "allow",
+            &format!("read {} bytes, verified", content.len()),
+        );
+
+        Ok(FileReadReport {
+            path: canonical,
+            len: content.len() as u64,
+            content,
+            verification,
+        })
+    }
+
     /// Whether this machine is a platform the daemon supports.
     #[must_use]
     pub fn platform_status(&self) -> VerificationStatus {
@@ -152,6 +313,7 @@ impl Default for Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use please_fs::DEFAULT_READ_LIMIT_BYTES;
     use serde_json::json;
 
     fn reader_policy() -> AccessPolicy {
@@ -159,9 +321,12 @@ mod tests {
     }
 
     #[test]
-    fn ships_with_system_info() {
+    fn ships_with_read_only_capabilities() {
         let daemon = Daemon::new();
-        assert!(daemon.registry().get("system.info").is_some());
+        assert_eq!(daemon.registry().len(), 3);
+        for name in ["system.info", "filesystem.inspect", "filesystem.read"] {
+            assert!(daemon.registry().get(name).is_some(), "{name} missing");
+        }
     }
 
     #[test]
@@ -227,6 +392,74 @@ mod tests {
         use please_core::VerificationStatus;
         let daemon = Daemon::new();
         assert_eq!(daemon.platform_status(), VerificationStatus::Verified);
+    }
+
+    #[test]
+    fn read_file_end_to_end_verifies() {
+        use please_core::VerificationStatus;
+        let daemon = Daemon::new();
+        let file = std::env::temp_dir().join(format!("please-e2e-{}", std::process::id()));
+        std::fs::write(&file, "hello please").unwrap();
+        let mut audit = AuditLog::new();
+        let policy = AccessPolicy::new(vec![PermissionScope::FilesystemRead]);
+        let report = daemon
+            .read_file(
+                &policy,
+                &ApprovalSet::none(),
+                &mut audit,
+                "agent-a",
+                &file,
+                DEFAULT_READ_LIMIT_BYTES,
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(report.content, "hello please");
+        assert_eq!(report.len, 12);
+        assert_eq!(report.verification.status, VerificationStatus::Verified);
+        assert!(audit.len() >= 2);
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn read_file_denies_scopeless_agent() {
+        let daemon = Daemon::new();
+        let file = std::env::temp_dir().join(format!("please-deny-{}", std::process::id()));
+        std::fs::write(&file, "secret").unwrap();
+        let mut audit = AuditLog::new();
+        let err = daemon
+            .read_file(
+                &AccessPolicy::default(),
+                &ApprovalSet::none(),
+                &mut audit,
+                "agent-a",
+                &file,
+                DEFAULT_READ_LIMIT_BYTES,
+                1_000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ExecError::Denied { .. }));
+        assert_eq!(audit.entries().last().unwrap().decision, "deny");
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn read_file_reports_missing_files() {
+        use please_fs::FsError;
+        let daemon = Daemon::new();
+        let mut audit = AuditLog::new();
+        let policy = AccessPolicy::new(vec![PermissionScope::FilesystemRead]);
+        let err = daemon
+            .read_file(
+                &policy,
+                &ApprovalSet::none(),
+                &mut audit,
+                "agent-a",
+                &std::env::temp_dir().join(format!("please-gone-{}", std::process::id())),
+                DEFAULT_READ_LIMIT_BYTES,
+                1_000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ExecError::Fs(FsError::NotFound { .. })));
     }
 
     #[test]
