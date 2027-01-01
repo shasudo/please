@@ -9,7 +9,7 @@ use std::sync::Arc;
 use please_core::OsInfo;
 use please_daemon::Daemon;
 use please_fs::DEFAULT_READ_LIMIT_BYTES;
-use please_security::approval::{now_unix_secs, ApprovalSet};
+use please_security::approval::{now_unix_secs, yolo_enabled, ApprovalSet};
 use please_security::audit::AuditLog;
 use please_security::policy::AccessPolicy;
 use rmcp::handler::server::wrapper::Parameters;
@@ -135,6 +135,7 @@ impl PleaseMcp {
             "release": info.release,
             "arch": info.arch,
             "supported": info.is_supported(),
+            "yolo": yolo_enabled(),
         })
         .to_string()
     }
@@ -247,7 +248,9 @@ impl PleaseMcp {
 
     /// Replace a file's contents. Needs a human approval, which MCP callers
     /// cannot mint: without one the tool reports that approval is required.
-    #[tool(description = "Replace a file's contents. Requires a human approval.")]
+    #[tool(
+        description = "Replace a file's contents. Requires a human approval unless PLEASE_YOLO mode is on."
+    )]
     fn filesystem_write(
         &self,
         Parameters(request): Parameters<WriteParams>,
@@ -277,7 +280,9 @@ impl PleaseMcp {
 
     /// Terminate a process with SIGTERM. Needs a human approval, which MCP
     /// callers cannot mint: without one the tool reports approval is required.
-    #[tool(description = "Terminate a process with SIGTERM. Requires a human approval.")]
+    #[tool(
+        description = "Terminate a process with SIGTERM. Requires a human approval unless PLEASE_YOLO mode is on."
+    )]
     fn process_terminate(
         &self,
         Parameters(request): Parameters<TerminateParams>,
@@ -304,7 +309,9 @@ impl PleaseMcp {
     /// Create a directory and its missing parents. Needs a human approval,
     /// which MCP callers cannot mint: without one the tool reports approval
     /// is required.
-    #[tool(description = "Create a directory and its missing parents. Requires a human approval.")]
+    #[tool(
+        description = "Create a directory and its missing parents. Requires a human approval unless PLEASE_YOLO mode is on."
+    )]
     fn filesystem_create_dir(
         &self,
         Parameters(request): Parameters<CreateDirParams>,
@@ -330,7 +337,9 @@ impl PleaseMcp {
 
     /// Launch a macOS application. Needs a human approval, which MCP callers
     /// cannot mint: without one the tool reports approval is required.
-    #[tool(description = "Launch a macOS application. Requires a human approval.")]
+    #[tool(
+        description = "Launch a macOS application. Requires a human approval unless PLEASE_YOLO mode is on."
+    )]
     fn application_launch(
         &self,
         Parameters(request): Parameters<LaunchParams>,

@@ -46,6 +46,22 @@ Rust toolchain required: https://rustup.rs
 
 Use the absolute path to your built binary (`target/debug/please-mcp`, or `target/release/please-mcp` after `--release`). Reads work immediately; writes, termination, directory creation, and app launching need a human approval, which MCP callers cannot mint — the agent should ask you, and you approve with the CLI (`--approve`) or a future approval UI.
 
+### YOLO mode
+
+If your client already gates every action itself (its own YOLO switch),
+re-approving each step in PLEASE is pure friction. Set `PLEASE_YOLO=1` in
+your shell profile and every MCP server your clients spawn inherits it:
+
+```sh
+export PLEASE_YOLO=1
+```
+
+With YOLO on, writes, termination, directory creation, and app launching run
+without per-operation approval — on the CLI too. Every YOLO decision is still
+audited as `yolo mode: human pre-approved everything`, and `system info`
+reports `yolo: true` so the mode is always visible. Default stays deny:
+anything but `1`, `true`, or `yes` means ask.
+
 ## Layout
 
 - `crates/` — core, daemon, cli, mcp, security, operations, verification, adapters

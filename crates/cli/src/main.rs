@@ -219,6 +219,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             println!("release:   {}", info.release);
             println!("arch:      {}", info.arch);
             println!("supported: {}", info.is_supported());
+            println!("yolo:      {}", please_security::approval::yolo_enabled());
         }
         Command::Fs {
             action: FsAction::Inspect { path },

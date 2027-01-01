@@ -12,7 +12,7 @@ use please_fs::FsError;
 use please_operations::operation::{LifecycleError, Operation, OperationId};
 use please_operations::state::OperationState;
 use please_process::{ProcessAbsent, ProcessInfo, ProcessPresent};
-use please_security::approval::ApprovalSet;
+use please_security::approval::{yolo_enabled, Approval, ApprovalSet};
 use please_security::audit::{AuditLog, StoreError};
 use please_security::engine::{authorize, Decision};
 use please_security::policy::AccessPolicy;
@@ -324,6 +324,17 @@ impl Daemon {
     ) -> Result<Operation, ExecError> {
         let mut operation =
             self.start_operation(OperationId::new_unique(), name, params, actor, now_secs)?;
+        // YOLO mode: the human pre-approved everything via PLEASE_YOLO
+        // (their client already gates actions itself). The effective
+        // approval is minted here so the engine logic stays untouched.
+        let yolo = yolo_enabled();
+        let yolo_set;
+        let approvals = if yolo {
+            yolo_set = ApprovalSet::new(vec![Approval::new(name, now_secs, u64::MAX)]);
+            &yolo_set
+        } else {
+            approvals
+        };
         let decision = self
             .authorize(policy, approvals, name, now_secs)
             .map_err(StartError::from)?;
@@ -347,7 +358,12 @@ impl Daemon {
                 Err(ExecError::NeedsApproval)
             }
             Decision::Allow => {
-                audit.record(actor, name, "allow", "scopes covered")?;
+                let detail = if yolo {
+                    "yolo mode: human pre-approved everything"
+                } else {
+                    "scopes covered"
+                };
+                audit.record(actor, name, "allow", detail)?;
                 operation.transition(OperationState::Authorized, now_secs)?;
                 Ok(operation)
             }
@@ -1013,6 +1029,7 @@ mod tests {
     #[test]
     fn write_needs_approval_then_verifies() {
         use please_core::VerificationStatus;
+        let _env = lock_env();
         let daemon = Daemon::new();
         let file = std::env::temp_dir().join(format!("please-write-{}", std::process::id()));
         let mut audit = AuditLog::new();
@@ -1073,6 +1090,7 @@ mod tests {
     #[test]
     fn terminate_needs_approval_then_verifies_absence() {
         use please_core::VerificationStatus;
+        let _env = lock_env();
         let daemon = Daemon::new();
         let mut child = std::process::Command::new("sleep")
             .arg("60")
@@ -1105,6 +1123,64 @@ mod tests {
         assert_eq!(report.pid, pid);
         assert_eq!(report.verification.status, VerificationStatus::Verified);
         let _ = child.wait();
+    }
+
+    /// Serializes tests that depend on the absence or presence of
+    /// `PLEASE_YOLO`. The variable is process-global, so parallel tests
+    /// would otherwise observe each other's setup.
+    static ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_env() -> std::sync::MutexGuard<'static, ()> {
+        ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Set PLEASE_YOLO for the duration of a test, restoring it after.
+    struct YoloGuard {
+        previous: Option<String>,
+    }
+
+    impl YoloGuard {
+        fn on() -> Self {
+            let previous = std::env::var("PLEASE_YOLO").ok();
+            std::env::set_var("PLEASE_YOLO", "1");
+            Self { previous }
+        }
+    }
+
+    impl Drop for YoloGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var("PLEASE_YOLO", value),
+                None => std::env::remove_var("PLEASE_YOLO"),
+            }
+        }
+    }
+
+    #[test]
+    fn yolo_mode_allows_without_presented_approval() {
+        use please_core::VerificationStatus;
+        let _env = lock_env();
+        let _guard = YoloGuard::on();
+        let daemon = Daemon::new();
+        let file = std::env::temp_dir().join(format!("please-yolo-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let mut audit = AuditLog::new();
+        let policy = AccessPolicy::new(vec![PermissionScope::FilesystemWrite]);
+        let report = daemon
+            .write_file(
+                &policy,
+                &ApprovalSet::none(),
+                &mut audit,
+                "agent-a",
+                &file,
+                "yolo write",
+                DEFAULT_WRITE_LIMIT_BYTES,
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(report.verification.status, VerificationStatus::Verified);
+        assert!(audit.entries().iter().any(|e| e.detail.contains("yolo")));
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]
@@ -1180,6 +1256,7 @@ mod tests {
 
     #[test]
     fn launch_needs_approval_and_rejects_unknown_apps() {
+        let _env = lock_env();
         let daemon = Daemon::new();
         let mut audit = AuditLog::new();
         let policy = AccessPolicy::new(vec![PermissionScope::ApplicationLaunch]);
