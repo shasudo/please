@@ -394,8 +394,25 @@ fn same_file(first: &Path, second: &Path) -> bool {
     }
 }
 
+/// Ad-hoc sign one installed binary. Unsigned-then-copied binaries can carry
+/// stale kernel validation state; a fresh signature after install keeps
+/// macOS from SIGKILLing the server on launch. Best effort: without
+/// developer tools there is nothing to sign with, and the copy still runs.
+#[cfg(target_os = "macos")]
+fn adhoc_sign(path: &Path) {
+    let _ = std::process::Command::new("codesign")
+        .args(["--force", "--sign", "-", "--timestamp=none"])
+        .arg(path)
+        .output();
+}
+
 /// Copy both binaries from the build directory into the stable directory.
 /// A binary already living at the destination is left alone.
+///
+/// Replacement is always remove-then-copy, never truncate-in-place: the
+/// kernel caches code-validation state per file, and rewriting bytes under
+/// a validated mapping permanently taints it (later execs die with
+/// SIGKILL). A fresh inode starts clean.
 fn install_binaries(exe_dir: &Path, to_dir: &Path) -> anyhow::Result<PathBuf> {
     let server_source = exe_dir.join(MCP_BIN_NAME);
     if !server_source.is_file() {
@@ -411,12 +428,17 @@ fn install_binaries(exe_dir: &Path, to_dir: &Path) -> anyhow::Result<PathBuf> {
         if same_file(&source, &destination) {
             continue;
         }
+        if destination.exists() {
+            std::fs::remove_file(&destination)?;
+        }
         std::fs::copy(&source, &destination)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o755))?;
         }
+        #[cfg(target_os = "macos")]
+        adhoc_sign(&destination);
     }
     Ok(to_dir.join(MCP_BIN_NAME))
 }
@@ -1092,6 +1114,30 @@ mod tests {
         assert!(same_file(&dir.join(CLI_BIN_NAME), &dir.join(CLI_BIN_NAME)));
         assert!(!same_file(&dir.join(CLI_BIN_NAME), &dir.join(MCP_BIN_NAME)));
         assert!(!same_file(&dir.join("absent"), &dir.join(CLI_BIN_NAME)));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn install_replaces_stale_dest_with_fresh_inode() {
+        use std::os::unix::fs::MetadataExt as _;
+        let root = scratch("reinstall");
+        let exe_dir = fake_exe(&root);
+        let to_dir = stable_dir(&root);
+        std::fs::create_dir_all(&to_dir).unwrap();
+        for name in [CLI_BIN_NAME, MCP_BIN_NAME] {
+            std::fs::write(to_dir.join(name), "stale bytes").unwrap();
+        }
+        let before = std::fs::metadata(to_dir.join(MCP_BIN_NAME)).unwrap().ino();
+        install_binaries(&exe_dir, &to_dir).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(to_dir.join(MCP_BIN_NAME)).unwrap(),
+            "dummy please-mcp"
+        );
+        // A new inode proves remove-then-copy, never truncate-in-place.
+        assert_ne!(
+            std::fs::metadata(to_dir.join(MCP_BIN_NAME)).unwrap().ino(),
+            before
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 
