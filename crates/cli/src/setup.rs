@@ -570,6 +570,64 @@ pub fn run_setup(
     Ok(log)
 }
 
+/// Minimal MCP handshake over any byte streams: send `initialize`, expect a
+/// result carrying `serverInfo`. Pure IO, so tests script both sides.
+pub fn handshake<R: std::io::BufRead, W: std::io::Write>(reader: &mut R, writer: &mut W) -> bool {
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "doctor",
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "please-doctor", "version": "0"},
+        },
+    });
+    if writeln!(writer, "{request}").is_err() || writer.flush().is_err() {
+        return false;
+    }
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(&line)
+        .map(|value| value.pointer("/result/serverInfo/name").is_some())
+        .unwrap_or(false)
+}
+
+/// Spawn the installed server and handshake it, with a timeout. Proves the
+/// binary clients launch actually answers, instead of dying on arrival.
+pub fn probe_server(server: &Path) -> bool {
+    let mut child = match std::process::Command::new(server)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return false,
+    };
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let (done, answered) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let ok = match (stdin, stdout) {
+            (Some(mut writer), Some(out)) => {
+                let mut reader = std::io::BufReader::new(out);
+                handshake(&mut reader, &mut writer)
+            }
+            _ => false,
+        };
+        let _ = done.send(ok);
+    });
+    let ok = answered
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap_or(false);
+    let _ = child.kill();
+    let _ = child.wait();
+    ok
+}
+
 /// One doctor finding.
 pub struct Check {
     pub name: String,
@@ -654,6 +712,35 @@ pub fn run_doctor(home: &Path, runner: &dyn Runner, yolo: bool) -> Vec<Check> {
             fix: Some("run `please setup` from a fresh build".to_string()),
         }
     });
+
+    if binaries_ok {
+        checks.push(if probe_server(&server) {
+            Check {
+                name: "server".to_string(),
+                status: Status::Pass,
+                detail: "installed server answers MCP initialize".to_string(),
+                fix: None,
+            }
+        } else {
+            Check {
+                name: "server".to_string(),
+                status: Status::Fail,
+                detail: "installed server does not answer; clients see a dead transport"
+                    .to_string(),
+                fix: Some(
+                    "run `please setup` from a fresh build, then start a new client session"
+                        .to_string(),
+                ),
+            }
+        });
+    } else {
+        checks.push(Check {
+            name: "server".to_string(),
+            status: Status::Info,
+            detail: "skipped, no binaries".to_string(),
+            fix: None,
+        });
+    }
 
     checks.push(Check {
         name: "shell".to_string(),
@@ -1009,6 +1096,35 @@ mod tests {
     }
 
     #[test]
+    fn handshake_accepts_only_server_info() {
+        let good = "{\"jsonrpc\":\"2.0\",\"id\":\"doctor\",\"result\":{\"serverInfo\":{\"name\":\"please_mcp\"}}}\n";
+        let mut reader = std::io::BufReader::new(good.as_bytes());
+        let mut writer = Vec::new();
+        assert!(handshake(&mut reader, &mut writer));
+        assert!(String::from_utf8(writer)
+            .unwrap()
+            .contains("\"method\":\"initialize\""));
+        for bad in [
+            "",
+            "not json\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"error\":{\"code\":-32600}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"result\":{}}\n",
+        ] {
+            let mut reader = std::io::BufReader::new(bad.as_bytes());
+            let mut writer = Vec::new();
+            assert!(
+                !handshake(&mut reader, &mut writer),
+                "input {bad:?} must fail"
+            );
+        }
+    }
+
+    #[test]
+    fn probe_rejects_unstartable_servers() {
+        assert!(!probe_server(&PathBuf::from("/no-such-please-server")));
+    }
+
+    #[test]
     fn doctor_reports_missing_binaries_and_stale_clients() {
         let root = scratch("doctor");
         let home = root.join("home");
@@ -1032,7 +1148,15 @@ mod tests {
             muse_get(&server.to_string_lossy(), ""),
         )]);
         let checks = run_doctor(&home, &runner, false);
-        assert!(checks.iter().all(|c| c.status != Status::Fail));
+        // Every check except the live server probe must pass: the dummy
+        // binaries cannot answer a handshake, so the probe must fail loudly.
+        for check in &checks {
+            if check.name == "server" {
+                assert_eq!(check.status, Status::Fail);
+                continue;
+            }
+            assert_ne!(check.status, Status::Fail, "{}", check.name);
+        }
 
         // A zero-byte binary is a broken install, not a pass.
         std::fs::write(stable_dir(&home).join(MCP_BIN_NAME), []).unwrap();
