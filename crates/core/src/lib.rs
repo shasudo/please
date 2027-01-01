@@ -17,7 +17,7 @@ pub enum RiskLevel {
 }
 
 /// Verification outcome. Never report success without evidence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum VerificationStatus {
     Verified,
     Failed,
