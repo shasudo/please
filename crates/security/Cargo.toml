@@ -1,0 +1,9 @@
+[package]
+name = "please-security"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+please-core = { path = "../core" }
+thiserror.workspace = true
