@@ -384,7 +384,18 @@ pub struct SetupOptions {
     pub yolo: bool,
 }
 
+/// Whether two paths name the same file. Copying a file onto itself
+/// truncates it to zero bytes, so setup must never do that: re-running an
+/// installed binary would destroy the install.
+fn same_file(first: &Path, second: &Path) -> bool {
+    match (first.canonicalize(), second.canonicalize()) {
+        (Ok(canonical_first), Ok(canonical_second)) => canonical_first == canonical_second,
+        _ => false,
+    }
+}
+
 /// Copy both binaries from the build directory into the stable directory.
+/// A binary already living at the destination is left alone.
 fn install_binaries(exe_dir: &Path, to_dir: &Path) -> anyhow::Result<PathBuf> {
     let server_source = exe_dir.join(MCP_BIN_NAME);
     if !server_source.is_file() {
@@ -394,18 +405,20 @@ fn install_binaries(exe_dir: &Path, to_dir: &Path) -> anyhow::Result<PathBuf> {
         );
     }
     std::fs::create_dir_all(to_dir)?;
-    std::fs::copy(exe_dir.join(CLI_BIN_NAME), to_dir.join(CLI_BIN_NAME))?;
-    let server = to_dir.join(MCP_BIN_NAME);
-    std::fs::copy(&server_source, &server)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        for name in [CLI_BIN_NAME, MCP_BIN_NAME] {
-            let path = to_dir.join(name);
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    for name in [CLI_BIN_NAME, MCP_BIN_NAME] {
+        let source = exe_dir.join(name);
+        let destination = to_dir.join(name);
+        if same_file(&source, &destination) {
+            continue;
+        }
+        std::fs::copy(&source, &destination)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o755))?;
         }
     }
-    Ok(server)
+    Ok(to_dir.join(MCP_BIN_NAME))
 }
 
 /// Install binaries, then converge every detected client on the stable
@@ -620,7 +633,12 @@ pub fn run_doctor(home: &Path, runner: &dyn Runner, yolo: bool) -> Vec<Check> {
     let mut checks = vec![];
     let to_dir = stable_dir(home);
     let server = to_dir.join(MCP_BIN_NAME);
-    let binaries_ok = to_dir.join(CLI_BIN_NAME).is_file() && server.is_file();
+    /// A binary counts only when it exists and is non-empty: a zero-byte
+    /// file means a truncated install, which must fail loudly, not pass.
+    fn binary_ok(path: &Path) -> bool {
+        std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    }
+    let binaries_ok = binary_ok(&to_dir.join(CLI_BIN_NAME)) && binary_ok(&server);
     checks.push(if binaries_ok {
         Check {
             name: "binaries".to_string(),
@@ -632,8 +650,8 @@ pub fn run_doctor(home: &Path, runner: &dyn Runner, yolo: bool) -> Vec<Check> {
         Check {
             name: "binaries".to_string(),
             status: Status::Fail,
-            detail: format!("{} is missing binaries", to_dir.display()),
-            fix: Some("run `please setup`".to_string()),
+            detail: format!("{} is missing binaries or they are empty", to_dir.display()),
+            fix: Some("run `please setup` from a fresh build".to_string()),
         }
     });
 
@@ -969,6 +987,28 @@ mod tests {
     }
 
     #[test]
+    fn install_never_copies_a_binary_onto_itself() {
+        let root = scratch("same-file");
+        let dir = stable_dir(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [CLI_BIN_NAME, MCP_BIN_NAME] {
+            std::fs::write(dir.join(name), format!("keep {name}")).unwrap();
+        }
+        let server = install_binaries(&dir, &dir).unwrap();
+        assert_eq!(server, dir.join(MCP_BIN_NAME));
+        for name in [CLI_BIN_NAME, MCP_BIN_NAME] {
+            assert_eq!(
+                std::fs::read_to_string(dir.join(name)).unwrap(),
+                format!("keep {name}")
+            );
+        }
+        assert!(same_file(&dir.join(CLI_BIN_NAME), &dir.join(CLI_BIN_NAME)));
+        assert!(!same_file(&dir.join(CLI_BIN_NAME), &dir.join(MCP_BIN_NAME)));
+        assert!(!same_file(&dir.join("absent"), &dir.join(CLI_BIN_NAME)));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn doctor_reports_missing_binaries_and_stale_clients() {
         let root = scratch("doctor");
         let home = root.join("home");
@@ -993,6 +1033,12 @@ mod tests {
         )]);
         let checks = run_doctor(&home, &runner, false);
         assert!(checks.iter().all(|c| c.status != Status::Fail));
+
+        // A zero-byte binary is a broken install, not a pass.
+        std::fs::write(stable_dir(&home).join(MCP_BIN_NAME), []).unwrap();
+        let checks = run_doctor(&home, &runner, false);
+        let binaries = checks.iter().find(|c| c.name == "binaries").unwrap();
+        assert_eq!(binaries.status, Status::Fail);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
