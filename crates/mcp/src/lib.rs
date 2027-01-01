@@ -32,6 +32,20 @@ pub struct ReadParams {
     pub limit_bytes: Option<u64>,
 }
 
+/// Parameters for `process_list`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ProcessListParams {
+    /// Maximum processes to return, by pid order. Defaults to 200.
+    pub limit: Option<usize>,
+}
+
+/// Parameters for `process_inspect`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ProcessInspectParams {
+    /// Process id to inspect.
+    pub pid: u32,
+}
+
 /// MCP service fronting one [`Daemon`].
 #[derive(Clone)]
 pub struct PleaseMcp {
@@ -53,6 +67,7 @@ impl PleaseMcp {
         AccessPolicy::new(vec![
             PermissionScope::SystemRead,
             PermissionScope::FilesystemRead,
+            PermissionScope::ProcessRead,
         ])
     }
 
@@ -136,6 +151,58 @@ impl PleaseMcp {
         })
         .to_string())
     }
+
+    /// List visible processes, capped for agent-sized responses.
+    #[tool(description = "List visible processes, capped for agent-sized responses.")]
+    fn process_list(
+        &self,
+        Parameters(request): Parameters<ProcessListParams>,
+    ) -> Result<String, McpError> {
+        let mut audit = AuditLog::new();
+        let report = self
+            .daemon
+            .list_processes(
+                &Self::read_only_policy(),
+                &ApprovalSet::none(),
+                &mut audit,
+                "mcp",
+                now_unix_secs(),
+            )
+            .map_err(Self::protocol_error)?;
+        let limit = request.limit.unwrap_or(200);
+        let processes: Vec<_> = report.processes.into_iter().take(limit).collect();
+        Ok(serde_json::json!({
+            "count": processes.len(),
+            "processes": processes,
+            "verification": format!("{:?}", report.verification.status),
+        })
+        .to_string())
+    }
+
+    /// Inspect one process by pid.
+    #[tool(description = "Inspect one process by pid.")]
+    fn process_inspect(
+        &self,
+        Parameters(request): Parameters<ProcessInspectParams>,
+    ) -> Result<String, McpError> {
+        let mut audit = AuditLog::new();
+        let report = self
+            .daemon
+            .inspect_process(
+                &Self::read_only_policy(),
+                &ApprovalSet::none(),
+                &mut audit,
+                "mcp",
+                request.pid,
+                now_unix_secs(),
+            )
+            .map_err(Self::protocol_error)?;
+        Ok(serde_json::json!({
+            "process": report.process,
+            "verification": format!("{:?}", report.verification.status),
+        })
+        .to_string())
+    }
 }
 
 #[cfg(test)]
@@ -199,6 +266,24 @@ mod tests {
         use please_core::registry::PermissionScope;
         let policy = PleaseMcp::read_only_policy();
         assert!(policy.covers(&[PermissionScope::SystemRead]));
+        assert!(policy.covers(&[PermissionScope::ProcessRead]));
         assert!(!policy.covers(&[PermissionScope::FilesystemWrite]));
+    }
+
+    #[test]
+    fn process_tools_round_trip() {
+        let list = service()
+            .process_list(Parameters(ProcessListParams { limit: Some(5) }))
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&list).unwrap();
+        assert!(value["count"].as_u64().unwrap() <= 5);
+        assert_eq!(value["verification"], "Verified");
+
+        let own = std::process::id();
+        let inspect = service()
+            .process_inspect(Parameters(ProcessInspectParams { pid: own }))
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&inspect).unwrap();
+        assert_eq!(value["process"]["pid"], own);
     }
 }

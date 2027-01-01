@@ -10,6 +10,7 @@ members = [
   "crates/verification",
   "crates/adapters",
   "crates/fs",
+  "crates/process",
 ]
 
 [workspace.package]

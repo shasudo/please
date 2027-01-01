@@ -11,6 +11,7 @@ use please_core::{Platform, RiskLevel, VerificationStatus};
 use please_fs::FsError;
 use please_operations::operation::{LifecycleError, Operation, OperationId};
 use please_operations::state::OperationState;
+use please_process::{ProcessInfo, ProcessPresent};
 use please_security::approval::ApprovalSet;
 use please_security::audit::AuditLog;
 use please_security::engine::{authorize, Decision};
@@ -42,6 +43,9 @@ pub enum ExecError {
     /// Scopes check out, but risk requires an explicit approval first.
     #[error("explicit approval required")]
     NeedsApproval,
+    /// The target does not exist.
+    #[error("not found: {what}")]
+    NotFound { what: String },
     /// Execution itself failed.
     #[error(transparent)]
     Fs(#[from] FsError),
@@ -51,6 +55,24 @@ pub enum ExecError {
     /// A lifecycle step failed (programmer error; the walk is fixed).
     #[error(transparent)]
     Lifecycle(#[from] LifecycleError),
+}
+
+/// What a verified `process.list` observed.
+#[derive(Debug, Clone)]
+pub struct ProcessListReport {
+    /// Snapshot at execution time, sorted by pid.
+    pub processes: Vec<ProcessInfo>,
+    /// Independent re-observation evidence.
+    pub verification: VerificationReport,
+}
+
+/// What a verified `process.inspect` observed.
+#[derive(Debug, Clone)]
+pub struct ProcessInspectReport {
+    /// The inspected process.
+    pub process: ProcessInfo,
+    /// Independent re-observation evidence.
+    pub verification: VerificationReport,
 }
 
 /// What a verified `filesystem.read` observed.
@@ -97,6 +119,11 @@ impl Daemon {
                 "filesystem.read",
                 "Read a UTF-8 file with a byte limit.",
                 vec![PermissionScope::FilesystemRead],
+            ),
+            (
+                "process.read",
+                "List processes or inspect one pid.",
+                vec![PermissionScope::ProcessRead],
             ),
         ];
         let mut registry = CapabilityRegistry::new();
@@ -193,6 +220,51 @@ impl Daemon {
         verify_with_timeout(checks, timeout_ms)
     }
 
+    /// Track one request: start the operation, authorize it, audit the outcome.
+    ///
+    /// Returns the operation past authorization. Denials and approval gates
+    /// transition the operation and audit before returning.
+    #[allow(clippy::too_many_arguments)]
+    fn track_allow(
+        &self,
+        name: &str,
+        params: serde_json::Value,
+        policy: &AccessPolicy,
+        approvals: &ApprovalSet,
+        audit: &mut AuditLog,
+        actor: &str,
+        now_secs: u64,
+    ) -> Result<Operation, ExecError> {
+        let mut operation =
+            self.start_operation(OperationId::new_unique(), name, params, actor, now_secs)?;
+        let decision = self
+            .authorize(policy, approvals, name, now_secs)
+            .map_err(StartError::from)?;
+        match decision {
+            Decision::Deny { missing } => {
+                operation.transition(OperationState::Rejected, now_secs)?;
+                let scopes: Vec<&str> = missing.iter().map(|s| s.as_str()).collect();
+                audit.record(
+                    actor,
+                    name,
+                    "deny",
+                    &format!("missing scopes: {}", scopes.join(", ")),
+                );
+                Err(ExecError::Denied { missing })
+            }
+            Decision::NeedsApproval => {
+                operation.transition(OperationState::ApprovalPending, now_secs)?;
+                audit.record(actor, name, "needs_approval", "explicit approval required");
+                Err(ExecError::NeedsApproval)
+            }
+            Decision::Allow => {
+                audit.record(actor, name, "allow", "scopes covered");
+                operation.transition(OperationState::Authorized, now_secs)?;
+                Ok(operation)
+            }
+        }
+    }
+
     /// Run `filesystem.inspect` end to end: authorize, inspect, audit.
     ///
     /// Metadata is the observation, so there is nothing further to verify:
@@ -212,29 +284,20 @@ impl Daemon {
         now_secs: u64,
     ) -> Result<please_fs::FileMeta, ExecError> {
         const NAME: &str = "filesystem.inspect";
-        match self
-            .authorize(policy, approvals, NAME, now_secs)
-            .map_err(StartError::from)?
-        {
-            Decision::Deny { missing } => {
-                let scopes: Vec<&str> = missing.iter().map(|s| s.as_str()).collect();
-                audit.record(
-                    actor,
-                    NAME,
-                    "deny",
-                    &format!("missing scopes: {}", scopes.join(", ")),
-                );
-                return Err(ExecError::Denied { missing });
-            }
-            Decision::NeedsApproval => {
-                audit.record(actor, NAME, "needs_approval", "explicit approval required");
-                return Err(ExecError::NeedsApproval);
-            }
-            Decision::Allow => {}
-        }
-        audit.record(actor, NAME, "allow", "scopes covered");
+        let mut operation = self.track_allow(
+            NAME,
+            serde_json::json!({"path": path}),
+            policy,
+            approvals,
+            audit,
+            actor,
+            now_secs,
+        )?;
+        operation.transition(OperationState::Executing, now_secs)?;
         match please_fs::inspect(path) {
             Ok(meta) => {
+                operation.transition(OperationState::Verifying, now_secs)?;
+                operation.transition(OperationState::Verified, now_secs)?;
                 audit.record(
                     actor,
                     NAME,
@@ -244,10 +307,133 @@ impl Daemon {
                 Ok(meta)
             }
             Err(e) => {
+                operation.transition(OperationState::Failed, now_secs)?;
                 audit.record(actor, NAME, "failed", &e.to_string());
                 Err(ExecError::Fs(e))
             }
         }
+    }
+
+    /// Run `process.list` end to end: authorize, snapshot, verify, audit.
+    ///
+    /// Verification re-observes independently: the daemon's own pid must show
+    /// up in a fresh snapshot, proving the listing mechanism works.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] for denied scopes or an unverifiable snapshot.
+    pub fn list_processes(
+        &self,
+        policy: &AccessPolicy,
+        approvals: &ApprovalSet,
+        audit: &mut AuditLog,
+        actor: &str,
+        now_secs: u64,
+    ) -> Result<ProcessListReport, ExecError> {
+        const NAME: &str = "process.read";
+        let mut operation = self.track_allow(
+            NAME,
+            serde_json::json!({}),
+            policy,
+            approvals,
+            audit,
+            actor,
+            now_secs,
+        )?;
+        operation.transition(OperationState::Executing, now_secs)?;
+        let processes = please_process::list_processes();
+
+        operation.transition(OperationState::Verifying, now_secs)?;
+        let present = ProcessPresent::new(std::process::id());
+        let checks: [&dyn Check; 1] = [&present];
+        let verification = self.verify(&checks, VERIFY_TIMEOUT_MS);
+        if verification.status != VerificationStatus::Verified {
+            operation.transition(OperationState::Failed, now_secs)?;
+            audit.record(
+                actor,
+                NAME,
+                "failed",
+                &format!("verification: {:?}", verification.status),
+            );
+            return Err(ExecError::Unverified {
+                status: verification.status,
+            });
+        }
+        operation.transition(OperationState::Verified, now_secs)?;
+        audit.record(
+            actor,
+            NAME,
+            "allow",
+            &format!("listed {} processes, verified", processes.len()),
+        );
+        Ok(ProcessListReport {
+            processes,
+            verification,
+        })
+    }
+
+    /// Run `process.inspect` end to end: authorize, look up, verify, audit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] for denied scopes, unknown pids, or a failed
+    /// re-observation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inspect_process(
+        &self,
+        policy: &AccessPolicy,
+        approvals: &ApprovalSet,
+        audit: &mut AuditLog,
+        actor: &str,
+        pid: u32,
+        now_secs: u64,
+    ) -> Result<ProcessInspectReport, ExecError> {
+        const NAME: &str = "process.read";
+        let mut operation = self.track_allow(
+            NAME,
+            serde_json::json!({"pid": pid}),
+            policy,
+            approvals,
+            audit,
+            actor,
+            now_secs,
+        )?;
+        operation.transition(OperationState::Executing, now_secs)?;
+        let Some(info) = please_process::inspect_process(pid) else {
+            operation.transition(OperationState::Failed, now_secs)?;
+            audit.record(actor, NAME, "failed", &format!("no such pid: {pid}"));
+            return Err(ExecError::NotFound {
+                what: format!("process {pid}"),
+            });
+        };
+
+        operation.transition(OperationState::Verifying, now_secs)?;
+        let present = ProcessPresent::new(pid);
+        let checks: [&dyn Check; 1] = [&present];
+        let verification = self.verify(&checks, VERIFY_TIMEOUT_MS);
+        if verification.status != VerificationStatus::Verified {
+            operation.transition(OperationState::Failed, now_secs)?;
+            audit.record(
+                actor,
+                NAME,
+                "failed",
+                &format!("verification: {:?}", verification.status),
+            );
+            return Err(ExecError::Unverified {
+                status: verification.status,
+            });
+        }
+        operation.transition(OperationState::Verified, now_secs)?;
+        audit.record(
+            actor,
+            NAME,
+            "allow",
+            &format!("inspected pid {pid}, verified"),
+        );
+        Ok(ProcessInspectReport {
+            process: info,
+            verification,
+        })
     }
 
     /// Run `filesystem.read` end to end: authorize, execute, verify, audit.
@@ -271,39 +457,15 @@ impl Daemon {
         now_secs: u64,
     ) -> Result<FileReadReport, ExecError> {
         const NAME: &str = "filesystem.read";
-        let mut operation = self.start_operation(
-            OperationId::new_unique(),
+        let mut operation = self.track_allow(
             NAME,
             serde_json::json!({"path": path}),
+            policy,
+            approvals,
+            audit,
             actor,
             now_secs,
         )?;
-
-        let decision = self
-            .authorize(policy, approvals, NAME, now_secs)
-            .map_err(StartError::from)?;
-        match decision {
-            Decision::Deny { missing } => {
-                operation.transition(OperationState::Rejected, now_secs)?;
-                let scopes: Vec<&str> = missing.iter().map(|s| s.as_str()).collect();
-                audit.record(
-                    actor,
-                    NAME,
-                    "deny",
-                    &format!("missing scopes: {}", scopes.join(", ")),
-                );
-                return Err(ExecError::Denied { missing });
-            }
-            Decision::NeedsApproval => {
-                operation.transition(OperationState::ApprovalPending, now_secs)?;
-                audit.record(actor, NAME, "needs_approval", "explicit approval required");
-                return Err(ExecError::NeedsApproval);
-            }
-            Decision::Allow => {}
-        }
-        audit.record(actor, NAME, "allow", "scopes covered");
-
-        operation.transition(OperationState::Authorized, now_secs)?;
         operation.transition(OperationState::Executing, now_secs)?;
         let content = match please_fs::read_text(path, limit_bytes) {
             Ok(content) => content,
@@ -380,8 +542,13 @@ mod tests {
     #[test]
     fn ships_with_read_only_capabilities() {
         let daemon = Daemon::new();
-        assert_eq!(daemon.registry().len(), 3);
-        for name in ["system.info", "filesystem.inspect", "filesystem.read"] {
+        assert_eq!(daemon.registry().len(), 4);
+        for name in [
+            "system.info",
+            "filesystem.inspect",
+            "filesystem.read",
+            "process.read",
+        ] {
             assert!(daemon.registry().get(name).is_some(), "{name} missing");
         }
     }
@@ -556,6 +723,66 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, ExecError::Denied { .. }));
+    }
+
+    #[test]
+    fn list_processes_end_to_end_verifies() {
+        use please_core::VerificationStatus;
+        let daemon = Daemon::new();
+        let mut audit = AuditLog::new();
+        let policy = AccessPolicy::new(vec![PermissionScope::ProcessRead]);
+        let report = daemon
+            .list_processes(&policy, &ApprovalSet::none(), &mut audit, "agent-a", 1_000)
+            .unwrap();
+        assert!(!report.processes.is_empty());
+        assert!(report.processes.iter().any(|p| p.pid == std::process::id()));
+        assert_eq!(report.verification.status, VerificationStatus::Verified);
+    }
+
+    #[test]
+    fn list_processes_denies_scopeless_agent() {
+        let daemon = Daemon::new();
+        let mut audit = AuditLog::new();
+        let err = daemon
+            .list_processes(
+                &AccessPolicy::default(),
+                &ApprovalSet::none(),
+                &mut audit,
+                "agent-a",
+                1_000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ExecError::Denied { .. }));
+    }
+
+    #[test]
+    fn inspect_process_round_trips_and_rejects_unknown() {
+        let daemon = Daemon::new();
+        let mut audit = AuditLog::new();
+        let policy = AccessPolicy::new(vec![PermissionScope::ProcessRead]);
+        let own = std::process::id();
+        let report = daemon
+            .inspect_process(
+                &policy,
+                &ApprovalSet::none(),
+                &mut audit,
+                "agent-a",
+                own,
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(report.process.pid, own);
+        let err = daemon
+            .inspect_process(
+                &policy,
+                &ApprovalSet::none(),
+                &mut audit,
+                "agent-a",
+                u32::MAX,
+                1_000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ExecError::NotFound { .. }));
     }
 
     #[test]

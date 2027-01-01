@@ -14,4 +14,5 @@ clap = { version = "4", features = ["derive"] }
 please-core = { path = "../core" }
 please-daemon = { path = "../daemon" }
 please-fs = { path = "../fs" }
+please-process = { path = "../process" }
 please-security = { path = "../security" }

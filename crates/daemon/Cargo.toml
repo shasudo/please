@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 please-core = { path = "../core" }
 please-fs = { path = "../fs" }
+please-process = { path = "../process" }
 please-operations = { path = "../operations" }
 please-security = { path = "../security" }
 please-verification = { path = "../verification" }

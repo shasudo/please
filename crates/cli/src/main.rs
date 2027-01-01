@@ -38,12 +38,28 @@ enum Command {
         #[command(subcommand)]
         action: FsAction,
     },
+    /// Process inspection.
+    Process {
+        #[command(subcommand)]
+        action: ProcessAction,
+    },
 }
 
 #[derive(Subcommand, Debug)]
 enum SystemAction {
     /// Print OS platform, release, and architecture.
     Info,
+}
+
+#[derive(Subcommand, Debug)]
+enum ProcessAction {
+    /// List visible processes.
+    List,
+    /// Inspect one pid.
+    Inspect {
+        /// Process id to inspect.
+        pid: u32,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -70,11 +86,36 @@ fn main() {
     }
 }
 
+/// Print the process table. A closed pipe (e.g. `| head`) ends output quietly
+/// instead of panicking: a truncated listing is still a successful listing.
+fn write_process_table(processes: &[please_process::ProcessInfo]) {
+    use std::io::Write as _;
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    if writeln!(out, "{:>8} {:>10}  NAME", "PID", "MEM-MB").is_err() {
+        return;
+    }
+    for process in processes {
+        if writeln!(
+            out,
+            "{:>8} {:>10.1}  {}",
+            process.pid,
+            process.memory_bytes as f64 / 1_048_576.0,
+            process.name
+        )
+        .is_err()
+        {
+            return;
+        }
+    }
+}
+
 /// Scopes this CLI grants itself: inspection only, never mutation.
 fn read_only_policy() -> AccessPolicy {
     AccessPolicy::new(vec![
         PermissionScope::SystemRead,
         PermissionScope::FilesystemRead,
+        PermissionScope::ProcessRead,
     ])
 }
 
@@ -116,7 +157,28 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 limit_bytes,
                 now,
             )?;
-            print!("{}", report.content);
+            // Closed pipes end output quietly, like the process table below.
+            use std::io::Write as _;
+            let _ = write!(std::io::stdout().lock(), "{}", report.content);
+        }
+        Command::Process {
+            action: ProcessAction::List,
+        } => {
+            let report = daemon.list_processes(&policy, &approvals, &mut audit, "cli", now)?;
+            write_process_table(&report.processes);
+        }
+        Command::Process {
+            action: ProcessAction::Inspect { pid },
+        } => {
+            let report =
+                daemon.inspect_process(&policy, &approvals, &mut audit, "cli", pid, now)?;
+            println!("pid:    {}", report.process.pid);
+            println!("name:   {}", report.process.name);
+            println!(
+                "exe:    {}",
+                report.process.exe.as_deref().unwrap_or("(unknown)")
+            );
+            println!("memory: {} bytes", report.process.memory_bytes);
         }
     }
     Ok(())
@@ -160,10 +222,29 @@ mod tests {
     }
 
     #[test]
+    fn parses_process_commands() {
+        let cli = Cli::try_parse_from(["please", "process", "list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Process {
+                action: ProcessAction::List
+            }
+        ));
+        let cli = Cli::try_parse_from(["please", "process", "inspect", "1"]).unwrap();
+        match cli.command {
+            Command::Process {
+                action: ProcessAction::Inspect { pid },
+            } => assert_eq!(pid, 1),
+            _ => panic!("wrong subcommand"),
+        }
+    }
+
+    #[test]
     fn read_only_policy_covers_inspection() {
         let policy = read_only_policy();
         assert!(policy.covers(&[PermissionScope::SystemRead]));
         assert!(policy.covers(&[PermissionScope::FilesystemRead]));
+        assert!(policy.covers(&[PermissionScope::ProcessRead]));
         assert!(!policy.covers(&[PermissionScope::FilesystemWrite]));
     }
 }
