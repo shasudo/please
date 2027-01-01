@@ -9,4 +9,9 @@ name = "please"
 path = "src/main.rs"
 
 [dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
 please-core = { path = "../core" }
+please-daemon = { path = "../daemon" }
+please-fs = { path = "../fs" }
+please-security = { path = "../security" }

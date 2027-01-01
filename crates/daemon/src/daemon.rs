@@ -193,6 +193,63 @@ impl Daemon {
         verify_with_timeout(checks, timeout_ms)
     }
 
+    /// Run `filesystem.inspect` end to end: authorize, inspect, audit.
+    ///
+    /// Metadata is the observation, so there is nothing further to verify:
+    /// the canonical path and its attributes are the evidence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] for unknown capabilities, denied scopes, or
+    /// filesystem failures.
+    pub fn inspect_file(
+        &self,
+        policy: &AccessPolicy,
+        approvals: &ApprovalSet,
+        audit: &mut AuditLog,
+        actor: &str,
+        path: &std::path::Path,
+        now_secs: u64,
+    ) -> Result<please_fs::FileMeta, ExecError> {
+        const NAME: &str = "filesystem.inspect";
+        match self
+            .authorize(policy, approvals, NAME, now_secs)
+            .map_err(StartError::from)?
+        {
+            Decision::Deny { missing } => {
+                let scopes: Vec<&str> = missing.iter().map(|s| s.as_str()).collect();
+                audit.record(
+                    actor,
+                    NAME,
+                    "deny",
+                    &format!("missing scopes: {}", scopes.join(", ")),
+                );
+                return Err(ExecError::Denied { missing });
+            }
+            Decision::NeedsApproval => {
+                audit.record(actor, NAME, "needs_approval", "explicit approval required");
+                return Err(ExecError::NeedsApproval);
+            }
+            Decision::Allow => {}
+        }
+        audit.record(actor, NAME, "allow", "scopes covered");
+        match please_fs::inspect(path) {
+            Ok(meta) => {
+                audit.record(
+                    actor,
+                    NAME,
+                    "allow",
+                    &format!("inspected {}", meta.path.display()),
+                );
+                Ok(meta)
+            }
+            Err(e) => {
+                audit.record(actor, NAME, "failed", &e.to_string());
+                Err(ExecError::Fs(e))
+            }
+        }
+    }
+
     /// Run `filesystem.read` end to end: authorize, execute, verify, audit.
     ///
     /// This is the pipeline every capability will follow. Read-only, so no
@@ -460,6 +517,45 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, ExecError::Fs(FsError::NotFound { .. })));
+    }
+
+    #[test]
+    fn inspect_file_end_to_end() {
+        let daemon = Daemon::new();
+        let dir = std::env::temp_dir().join(format!("please-inspect-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut audit = AuditLog::new();
+        let policy = AccessPolicy::new(vec![PermissionScope::FilesystemRead]);
+        let meta = daemon
+            .inspect_file(
+                &policy,
+                &ApprovalSet::none(),
+                &mut audit,
+                "agent-a",
+                &dir,
+                1_000,
+            )
+            .unwrap();
+        assert!(meta.is_dir);
+        assert!(audit.len() >= 2);
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn inspect_file_denies_scopeless_agent() {
+        let daemon = Daemon::new();
+        let mut audit = AuditLog::new();
+        let err = daemon
+            .inspect_file(
+                &AccessPolicy::default(),
+                &ApprovalSet::none(),
+                &mut audit,
+                "agent-a",
+                std::path::Path::new("/tmp"),
+                1_000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ExecError::Denied { .. }));
     }
 
     #[test]
