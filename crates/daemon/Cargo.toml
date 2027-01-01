@@ -10,6 +10,9 @@ path = "src/main.rs"
 
 [dependencies]
 please-core = { path = "../core" }
+please-operations = { path = "../operations" }
+please-security = { path = "../security" }
+please-verification = { path = "../verification" }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
