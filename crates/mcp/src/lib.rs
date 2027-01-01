@@ -46,6 +46,24 @@ pub struct ProcessInspectParams {
     pub pid: u32,
 }
 
+/// Parameters for `filesystem_write`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct WriteParams {
+    /// Filesystem path to write.
+    pub path: String,
+    /// New contents.
+    pub content: String,
+    /// Maximum bytes to write. Defaults to 10 MiB.
+    pub limit_bytes: Option<u64>,
+}
+
+/// Parameters for `process_terminate`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct TerminateParams {
+    /// Process id to terminate with SIGTERM.
+    pub pid: u32,
+}
+
 /// MCP service fronting one [`Daemon`].
 #[derive(Clone)]
 pub struct PleaseMcp {
@@ -61,13 +79,17 @@ impl PleaseMcp {
         }
     }
 
-    /// Inspection scopes this service grants: never mutation.
-    fn read_only_policy() -> AccessPolicy {
+    /// Scopes this service grants. Writes and termination additionally need an
+    /// explicit approval, which MCP callers cannot mint: agents must ask the
+    /// human, who approves out of band (e.g. the CLI `--approve` flag).
+    fn full_policy() -> AccessPolicy {
         use please_core::registry::PermissionScope;
         AccessPolicy::new(vec![
             PermissionScope::SystemRead,
             PermissionScope::FilesystemRead,
             PermissionScope::ProcessRead,
+            PermissionScope::FilesystemWrite,
+            PermissionScope::ProcessManage,
         ])
     }
 
@@ -108,7 +130,7 @@ impl PleaseMcp {
         let meta = self
             .daemon
             .inspect_file(
-                &Self::read_only_policy(),
+                &Self::full_policy(),
                 &ApprovalSet::none(),
                 &mut audit,
                 "mcp",
@@ -134,7 +156,7 @@ impl PleaseMcp {
         let report = self
             .daemon
             .read_file(
-                &Self::read_only_policy(),
+                &Self::full_policy(),
                 &ApprovalSet::none(),
                 &mut audit,
                 "mcp",
@@ -162,7 +184,7 @@ impl PleaseMcp {
         let report = self
             .daemon
             .list_processes(
-                &Self::read_only_policy(),
+                &Self::full_policy(),
                 &ApprovalSet::none(),
                 &mut audit,
                 "mcp",
@@ -189,7 +211,7 @@ impl PleaseMcp {
         let report = self
             .daemon
             .inspect_process(
-                &Self::read_only_policy(),
+                &Self::full_policy(),
                 &ApprovalSet::none(),
                 &mut audit,
                 "mcp",
@@ -199,6 +221,62 @@ impl PleaseMcp {
             .map_err(Self::protocol_error)?;
         Ok(serde_json::json!({
             "process": report.process,
+            "verification": format!("{:?}", report.verification.status),
+        })
+        .to_string())
+    }
+
+    /// Replace a file's contents. Needs a human approval, which MCP callers
+    /// cannot mint: without one the tool reports that approval is required.
+    #[tool(description = "Replace a file's contents. Requires a human approval.")]
+    fn filesystem_write(
+        &self,
+        Parameters(request): Parameters<WriteParams>,
+    ) -> Result<String, McpError> {
+        use please_fs::DEFAULT_WRITE_LIMIT_BYTES;
+        let mut audit = AuditLog::new();
+        let report = self
+            .daemon
+            .write_file(
+                &Self::full_policy(),
+                &ApprovalSet::none(),
+                &mut audit,
+                "mcp",
+                std::path::Path::new(&request.path),
+                &request.content,
+                request.limit_bytes.unwrap_or(DEFAULT_WRITE_LIMIT_BYTES),
+                now_unix_secs(),
+            )
+            .map_err(Self::protocol_error)?;
+        Ok(serde_json::json!({
+            "path": report.path.display().to_string(),
+            "len": report.len,
+            "verification": format!("{:?}", report.verification.status),
+        })
+        .to_string())
+    }
+
+    /// Terminate a process with SIGTERM. Needs a human approval, which MCP
+    /// callers cannot mint: without one the tool reports approval is required.
+    #[tool(description = "Terminate a process with SIGTERM. Requires a human approval.")]
+    fn process_terminate(
+        &self,
+        Parameters(request): Parameters<TerminateParams>,
+    ) -> Result<String, McpError> {
+        let mut audit = AuditLog::new();
+        let report = self
+            .daemon
+            .terminate_process(
+                &Self::full_policy(),
+                &ApprovalSet::none(),
+                &mut audit,
+                "mcp",
+                request.pid,
+                now_unix_secs(),
+            )
+            .map_err(Self::protocol_error)?;
+        Ok(serde_json::json!({
+            "pid": report.pid,
             "verification": format!("{:?}", report.verification.status),
         })
         .to_string())
@@ -262,12 +340,33 @@ mod tests {
     }
 
     #[test]
-    fn read_only_policy_covers_inspection() {
+    fn full_policy_covers_v1_but_not_security() {
         use please_core::registry::PermissionScope;
-        let policy = PleaseMcp::read_only_policy();
+        let policy = PleaseMcp::full_policy();
         assert!(policy.covers(&[PermissionScope::SystemRead]));
         assert!(policy.covers(&[PermissionScope::ProcessRead]));
-        assert!(!policy.covers(&[PermissionScope::FilesystemWrite]));
+        assert!(policy.covers(&[PermissionScope::FilesystemWrite]));
+        assert!(policy.covers(&[PermissionScope::ProcessManage]));
+        assert!(!policy.covers(&[PermissionScope::SecurityManage]));
+    }
+
+    #[test]
+    fn write_tools_require_approval_over_mcp() {
+        let err = service()
+            .filesystem_write(Parameters(WriteParams {
+                path: "/tmp/please-mcp-write.txt".to_string(),
+                content: "hi".to_string(),
+                limit_bytes: None,
+            }))
+            .unwrap_err();
+        assert!(err.to_string().contains("approval"));
+        let err = service()
+            .process_terminate(Parameters(TerminateParams {
+                pid: std::process::id(),
+            }))
+            .unwrap_err();
+        assert!(err.to_string().contains("approval"));
+        assert!(!std::path::Path::new("/tmp/please-mcp-write.txt").exists());
     }
 
     #[test]

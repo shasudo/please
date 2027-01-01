@@ -5,6 +5,6 @@
 pub mod daemon;
 
 pub use daemon::{
-    Daemon, ExecError, FileReadReport, ProcessInspectReport, ProcessListReport, StartError,
-    VERIFY_TIMEOUT_MS,
+    Daemon, ExecError, FileReadReport, FileWriteReport, ProcessInspectReport, ProcessListReport,
+    StartError, TerminateReport, TERMINATE_POLL_MS, TERMINATE_TIMEOUT_MS, VERIFY_TIMEOUT_MS,
 };

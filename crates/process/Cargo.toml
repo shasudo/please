@@ -8,3 +8,4 @@ license.workspace = true
 please-verification = { path = "../verification" }
 serde.workspace = true
 sysinfo = "0.40"
+thiserror.workspace = true

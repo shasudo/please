@@ -1,16 +1,17 @@
 //! PLEASE CLI: manual debugging, scripting, and testing.
 //!
-//! A read-only tool for v0.1. It grants itself only inspection scopes, and
-//! every request still travels the daemon pipeline: authorize, execute,
-//! verify, audit. Failures exit nonzero with the reason on stderr.
+//! Every request travels the daemon pipeline: authorize, execute, verify,
+//! audit. Reads run on inspection scopes; writes and termination additionally
+//! need `--approve`, which records the invoking human's explicit approval.
+//! Failures exit nonzero with the reason on stderr.
 
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use please_core::registry::PermissionScope;
 use please_daemon::Daemon;
-use please_fs::DEFAULT_READ_LIMIT_BYTES;
-use please_security::approval::{now_unix_secs, ApprovalSet};
+use please_fs::{DEFAULT_READ_LIMIT_BYTES, DEFAULT_WRITE_LIMIT_BYTES};
+use please_security::approval::{now_unix_secs, Approval, ApprovalSet};
 use please_security::audit::AuditLog;
 use please_security::policy::AccessPolicy;
 
@@ -60,6 +61,14 @@ enum ProcessAction {
         /// Process id to inspect.
         pid: u32,
     },
+    /// Terminate one pid with SIGTERM (needs --approve).
+    Terminate {
+        /// Process id to terminate.
+        pid: u32,
+        /// I, the human running this, approve this high-risk operation.
+        #[arg(long)]
+        approve: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -76,6 +85,19 @@ enum FsAction {
         /// Maximum bytes to read.
         #[arg(long, default_value_t = DEFAULT_READ_LIMIT_BYTES)]
         limit_bytes: u64,
+    },
+    /// Replace a file's contents (needs --approve).
+    Write {
+        /// Path to write.
+        path: PathBuf,
+        /// New contents.
+        content: String,
+        /// Maximum bytes to write.
+        #[arg(long, default_value_t = DEFAULT_WRITE_LIMIT_BYTES)]
+        limit_bytes: u64,
+        /// I, the human running this, approve this medium-risk operation.
+        #[arg(long)]
+        approve: bool,
     },
 }
 
@@ -110,19 +132,31 @@ fn write_process_table(processes: &[please_process::ProcessInfo]) {
     }
 }
 
-/// Scopes this CLI grants itself: inspection only, never mutation.
-fn read_only_policy() -> AccessPolicy {
+/// Scopes this CLI grants itself: the full v0.1 set. Writes and termination
+/// still stop without an explicit per-command `--approve`.
+fn full_policy() -> AccessPolicy {
     AccessPolicy::new(vec![
         PermissionScope::SystemRead,
         PermissionScope::FilesystemRead,
         PermissionScope::ProcessRead,
+        PermissionScope::FilesystemWrite,
+        PermissionScope::ProcessManage,
     ])
+}
+
+/// Approval the invoking human grants with `--approve`, good for five minutes.
+fn human_approval(capability: &str, approve: bool, now: u64) -> ApprovalSet {
+    if approve {
+        ApprovalSet::new(vec![Approval::new(capability, now, 300)])
+    } else {
+        ApprovalSet::none()
+    }
 }
 
 fn run(cli: Cli) -> anyhow::Result<()> {
     let daemon = Daemon::new();
-    let policy = read_only_policy();
-    let approvals = ApprovalSet::none();
+    let policy = full_policy();
+    let none = ApprovalSet::none();
     let mut audit = AuditLog::new();
     let now = now_unix_secs();
 
@@ -139,7 +173,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Fs {
             action: FsAction::Inspect { path },
         } => {
-            let meta = daemon.inspect_file(&policy, &approvals, &mut audit, "cli", &path, now)?;
+            let meta = daemon.inspect_file(&policy, &none, &mut audit, "cli", &path, now)?;
             let kind = if meta.is_dir { "dir" } else { "file" };
             println!("path: {}", meta.path.display());
             println!("kind: {kind}");
@@ -148,15 +182,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Fs {
             action: FsAction::Read { path, limit_bytes },
         } => {
-            let report = daemon.read_file(
-                &policy,
-                &approvals,
-                &mut audit,
-                "cli",
-                &path,
-                limit_bytes,
-                now,
-            )?;
+            let report =
+                daemon.read_file(&policy, &none, &mut audit, "cli", &path, limit_bytes, now)?;
             // Closed pipes end output quietly, like the process table below.
             use std::io::Write as _;
             let _ = write!(std::io::stdout().lock(), "{}", report.content);
@@ -164,14 +191,13 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Process {
             action: ProcessAction::List,
         } => {
-            let report = daemon.list_processes(&policy, &approvals, &mut audit, "cli", now)?;
+            let report = daemon.list_processes(&policy, &none, &mut audit, "cli", now)?;
             write_process_table(&report.processes);
         }
         Command::Process {
             action: ProcessAction::Inspect { pid },
         } => {
-            let report =
-                daemon.inspect_process(&policy, &approvals, &mut audit, "cli", pid, now)?;
+            let report = daemon.inspect_process(&policy, &none, &mut audit, "cli", pid, now)?;
             println!("pid:    {}", report.process.pid);
             println!("name:   {}", report.process.name);
             println!(
@@ -179,6 +205,39 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 report.process.exe.as_deref().unwrap_or("(unknown)")
             );
             println!("memory: {} bytes", report.process.memory_bytes);
+        }
+        Command::Fs {
+            action:
+                FsAction::Write {
+                    path,
+                    content,
+                    limit_bytes,
+                    approve,
+                },
+        } => {
+            let approvals = human_approval("filesystem.write", approve, now);
+            let report = daemon.write_file(
+                &policy,
+                &approvals,
+                &mut audit,
+                "cli",
+                &path,
+                &content,
+                limit_bytes,
+                now,
+            )?;
+            println!("wrote {} bytes to {}", report.len, report.path.display());
+        }
+        Command::Process {
+            action: ProcessAction::Terminate { pid, approve },
+        } => {
+            let approvals = human_approval("process.manage", approve, now);
+            let report =
+                daemon.terminate_process(&policy, &approvals, &mut audit, "cli", pid, now)?;
+            println!(
+                "terminated pid {}, {:?}",
+                report.pid, report.verification.status
+            );
         }
     }
     Ok(())
@@ -240,11 +299,61 @@ mod tests {
     }
 
     #[test]
-    fn read_only_policy_covers_inspection() {
-        let policy = read_only_policy();
+    fn parses_write_and_terminate_with_approve() {
+        let cli = Cli::try_parse_from(["please", "fs", "write", "/tmp/a.txt", "hi", "--approve"])
+            .unwrap();
+        match cli.command {
+            Command::Fs {
+                action:
+                    FsAction::Write {
+                        approve,
+                        limit_bytes,
+                        ..
+                    },
+            } => {
+                assert!(approve);
+                assert_eq!(limit_bytes, DEFAULT_WRITE_LIMIT_BYTES);
+            }
+            _ => panic!("wrong subcommand"),
+        }
+        let cli = Cli::try_parse_from(["please", "fs", "write", "/tmp/a.txt", "hi"]).unwrap();
+        match cli.command {
+            Command::Fs {
+                action: FsAction::Write { approve, .. },
+            } => assert!(!approve),
+            _ => panic!("wrong subcommand"),
+        }
+        let cli =
+            Cli::try_parse_from(["please", "process", "terminate", "99", "--approve"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Process {
+                action: ProcessAction::Terminate {
+                    pid: 99,
+                    approve: true
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn full_policy_covers_v1_scopes_but_not_security() {
+        let policy = full_policy();
         assert!(policy.covers(&[PermissionScope::SystemRead]));
         assert!(policy.covers(&[PermissionScope::FilesystemRead]));
         assert!(policy.covers(&[PermissionScope::ProcessRead]));
-        assert!(!policy.covers(&[PermissionScope::FilesystemWrite]));
+        assert!(policy.covers(&[PermissionScope::FilesystemWrite]));
+        assert!(policy.covers(&[PermissionScope::ProcessManage]));
+        assert!(!policy.covers(&[PermissionScope::SecurityManage]));
+    }
+
+    #[test]
+    fn human_approval_is_bound_and_absent_by_default() {
+        let granted = human_approval("filesystem.write", true, 1_000);
+        assert!(granted.valid_for("filesystem.write", 1_000));
+        assert!(!granted.valid_for("process.manage", 1_000));
+        assert!(
+            !human_approval("filesystem.write", false, 1_000).valid_for("filesystem.write", 1_000)
+        );
     }
 }

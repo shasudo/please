@@ -11,7 +11,7 @@ use please_core::{Platform, RiskLevel, VerificationStatus};
 use please_fs::FsError;
 use please_operations::operation::{LifecycleError, Operation, OperationId};
 use please_operations::state::OperationState;
-use please_process::{ProcessInfo, ProcessPresent};
+use please_process::{ProcessAbsent, ProcessInfo, ProcessPresent};
 use please_security::approval::ApprovalSet;
 use please_security::audit::AuditLog;
 use please_security::engine::{authorize, Decision};
@@ -19,6 +19,7 @@ use please_security::policy::AccessPolicy;
 use please_verification::check::Check;
 use please_verification::check::{FileContentsEqual, PathExists};
 use please_verification::verification::{verify_with_timeout, VerificationReport};
+use std::time::{Duration, Instant};
 
 /// Failures when accepting a new operation.
 #[derive(Debug, thiserror::Error)]
@@ -49,6 +50,9 @@ pub enum ExecError {
     /// Execution itself failed.
     #[error(transparent)]
     Fs(#[from] FsError),
+    /// Termination signalling failed.
+    #[error(transparent)]
+    Terminate(#[from] please_process::TerminateError),
     /// Post-execution checks did not verify the outcome.
     #[error("unverified outcome: {status:?}")]
     Unverified { status: VerificationStatus },
@@ -75,6 +79,26 @@ pub struct ProcessInspectReport {
     pub verification: VerificationReport,
 }
 
+/// What a verified `filesystem.write` observed.
+#[derive(Debug, Clone)]
+pub struct FileWriteReport {
+    /// Canonical path that was written.
+    pub path: std::path::PathBuf,
+    /// Bytes written.
+    pub len: u64,
+    /// Post-write re-read evidence.
+    pub verification: VerificationReport,
+}
+
+/// What a verified `process.manage` termination observed.
+#[derive(Debug, Clone)]
+pub struct TerminateReport {
+    /// Terminated pid.
+    pub pid: u32,
+    /// Absence re-observation evidence.
+    pub verification: VerificationReport,
+}
+
 /// What a verified `filesystem.read` observed.
 #[derive(Debug, Clone)]
 pub struct FileReadReport {
@@ -91,6 +115,12 @@ pub struct FileReadReport {
 /// Budget for post-read verification checks.
 pub const VERIFY_TIMEOUT_MS: u64 = 5_000;
 
+/// How long termination verification polls for absence.
+pub const TERMINATE_TIMEOUT_MS: u64 = 5_000;
+
+/// Delay between absence polls.
+pub const TERMINATE_POLL_MS: u64 = 100;
+
 /// The local daemon: registry owner and request router.
 #[derive(Debug)]
 pub struct Daemon {
@@ -100,8 +130,8 @@ pub struct Daemon {
 impl Daemon {
     /// Build a daemon with the compiled-in capabilities.
     ///
-    /// Read-only inspection first: `system.info`, `filesystem.inspect`,
-    /// `filesystem.read`. All macOS only for v0.1.
+    /// Reads stay read-only; writes and termination carry Medium and High
+    /// risk, so they demand explicit approval. All macOS only for v0.1.
     #[must_use]
     pub fn new() -> Self {
         let built_ins = [
@@ -109,33 +139,44 @@ impl Daemon {
                 "system.info",
                 "Inspect OS version, architecture, and permissions.",
                 vec![PermissionScope::SystemRead],
+                RiskLevel::ReadOnly,
             ),
             (
                 "filesystem.inspect",
                 "Resolve a path and report its metadata.",
                 vec![PermissionScope::FilesystemRead],
+                RiskLevel::ReadOnly,
             ),
             (
                 "filesystem.read",
                 "Read a UTF-8 file with a byte limit.",
                 vec![PermissionScope::FilesystemRead],
+                RiskLevel::ReadOnly,
             ),
             (
                 "process.read",
                 "List processes or inspect one pid.",
                 vec![PermissionScope::ProcessRead],
+                RiskLevel::ReadOnly,
+            ),
+            (
+                "filesystem.write",
+                "Replace a file's contents, with a byte limit.",
+                vec![PermissionScope::FilesystemWrite],
+                RiskLevel::Medium,
+            ),
+            (
+                "process.manage",
+                "Terminate a process with SIGTERM.",
+                vec![PermissionScope::ProcessManage],
+                RiskLevel::High,
             ),
         ];
         let mut registry = CapabilityRegistry::new();
-        for (name, description, permissions) in built_ins {
-            let capability = Capability::new(
-                name,
-                description,
-                permissions,
-                RiskLevel::ReadOnly,
-                vec![Platform::MacOs],
-            )
-            .expect("built-in capability names are valid");
+        for (name, description, permissions, risk) in built_ins {
+            let capability =
+                Capability::new(name, description, permissions, risk, vec![Platform::MacOs])
+                    .expect("built-in capability names are valid");
             registry
                 .register(capability)
                 .expect("built-in capability registers once");
@@ -512,6 +553,155 @@ impl Daemon {
         })
     }
 
+    /// Run `filesystem.write` end to end: authorize, write, verify, audit.
+    ///
+    /// Medium risk: scopes alone never suffice. The caller must present an
+    /// explicit, unexpired approval or the request stops at approval-pending.
+    /// Verification re-reads the file and compares byte for byte.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] for denied or unapproved scopes, filesystem
+    /// failures, or a verification mismatch after the write.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_file(
+        &self,
+        policy: &AccessPolicy,
+        approvals: &ApprovalSet,
+        audit: &mut AuditLog,
+        actor: &str,
+        path: &std::path::Path,
+        content: &str,
+        limit_bytes: u64,
+        now_secs: u64,
+    ) -> Result<FileWriteReport, ExecError> {
+        const NAME: &str = "filesystem.write";
+        let mut operation = self.track_allow(
+            NAME,
+            serde_json::json!({"path": path, "len": content.len()}),
+            policy,
+            approvals,
+            audit,
+            actor,
+            now_secs,
+        )?;
+        operation.transition(OperationState::Executing, now_secs)?;
+        match please_fs::write_text(path, content, limit_bytes) {
+            Ok(_) => {}
+            Err(e) => {
+                operation.transition(OperationState::Failed, now_secs)?;
+                audit.record(actor, NAME, "failed", &e.to_string());
+                return Err(ExecError::Fs(e));
+            }
+        }
+
+        operation.transition(OperationState::Verifying, now_secs)?;
+        let canonical = please_fs::inspect(path)
+            .expect("path written seconds ago")
+            .path;
+        let contents = FileContentsEqual::new(&canonical, content);
+        let checks: [&dyn Check; 1] = [&contents];
+        let verification = self.verify(&checks, VERIFY_TIMEOUT_MS);
+        if verification.status != VerificationStatus::Verified {
+            operation.transition(OperationState::Failed, now_secs)?;
+            audit.record(
+                actor,
+                NAME,
+                "failed",
+                &format!("verification: {:?}", verification.status),
+            );
+            return Err(ExecError::Unverified {
+                status: verification.status,
+            });
+        }
+        operation.transition(OperationState::Verified, now_secs)?;
+        audit.record(
+            actor,
+            NAME,
+            "allow",
+            &format!("wrote {} bytes, verified", content.len()),
+        );
+        Ok(FileWriteReport {
+            path: canonical,
+            len: content.len() as u64,
+            verification,
+        })
+    }
+
+    /// Run `process.manage` (SIGTERM) end to end: authorize, signal, verify.
+    ///
+    /// High risk: explicit approval is mandatory. Verification polls a fresh
+    /// snapshot until the pid stays absent, bounded by [`TERMINATE_TIMEOUT_MS`]:
+    /// delivery is not completion. Already-absent pids verify immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] for denied or unapproved scopes, signal failures,
+    /// or a pid that refuses to exit within the timeout.
+    pub fn terminate_process(
+        &self,
+        policy: &AccessPolicy,
+        approvals: &ApprovalSet,
+        audit: &mut AuditLog,
+        actor: &str,
+        pid: u32,
+        now_secs: u64,
+    ) -> Result<TerminateReport, ExecError> {
+        const NAME: &str = "process.manage";
+        let mut operation = self.track_allow(
+            NAME,
+            serde_json::json!({"pid": pid}),
+            policy,
+            approvals,
+            audit,
+            actor,
+            now_secs,
+        )?;
+        operation.transition(OperationState::Executing, now_secs)?;
+        match please_process::terminate_process(pid) {
+            Ok(_) => {}
+            Err(e) => {
+                operation.transition(OperationState::Failed, now_secs)?;
+                audit.record(actor, NAME, "failed", &e.to_string());
+                return Err(ExecError::Terminate(e));
+            }
+        }
+
+        operation.transition(OperationState::Verifying, now_secs)?;
+        let absent = ProcessAbsent::new(pid);
+        let checks: [&dyn Check; 1] = [&absent];
+        let started = Instant::now();
+        let verification = loop {
+            let report = self.verify(&checks, VERIFY_TIMEOUT_MS);
+            if report.status == VerificationStatus::Verified
+                || started.elapsed() >= Duration::from_millis(TERMINATE_TIMEOUT_MS)
+            {
+                break report;
+            }
+            std::thread::sleep(Duration::from_millis(TERMINATE_POLL_MS));
+        };
+        if verification.status != VerificationStatus::Verified {
+            operation.transition(OperationState::Failed, now_secs)?;
+            audit.record(
+                actor,
+                NAME,
+                "failed",
+                &format!("pid {pid} still present after timeout"),
+            );
+            return Err(ExecError::Unverified {
+                status: verification.status,
+            });
+        }
+        operation.transition(OperationState::Verified, now_secs)?;
+        audit.record(
+            actor,
+            NAME,
+            "allow",
+            &format!("terminated pid {pid}, verified absent"),
+        );
+        Ok(TerminateReport { pid, verification })
+    }
+
     /// Whether this machine is a platform the daemon supports.
     #[must_use]
     pub fn platform_status(&self) -> VerificationStatus {
@@ -532,7 +722,7 @@ impl Default for Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use please_fs::DEFAULT_READ_LIMIT_BYTES;
+    use please_fs::{DEFAULT_READ_LIMIT_BYTES, DEFAULT_WRITE_LIMIT_BYTES};
     use serde_json::json;
 
     fn reader_policy() -> AccessPolicy {
@@ -540,17 +730,144 @@ mod tests {
     }
 
     #[test]
-    fn ships_with_read_only_capabilities() {
+    fn ships_with_read_and_write_capabilities() {
         let daemon = Daemon::new();
-        assert_eq!(daemon.registry().len(), 4);
+        assert_eq!(daemon.registry().len(), 6);
         for name in [
             "system.info",
             "filesystem.inspect",
             "filesystem.read",
             "process.read",
+            "filesystem.write",
+            "process.manage",
         ] {
             assert!(daemon.registry().get(name).is_some(), "{name} missing");
         }
+    }
+
+    fn write_approvals(now: u64) -> ApprovalSet {
+        use please_security::approval::Approval;
+        ApprovalSet::new(vec![Approval::new("filesystem.write", now, 300)])
+    }
+
+    fn terminate_approvals(now: u64) -> ApprovalSet {
+        use please_security::approval::Approval;
+        ApprovalSet::new(vec![Approval::new("process.manage", now, 300)])
+    }
+
+    #[test]
+    fn write_needs_approval_then_verifies() {
+        use please_core::VerificationStatus;
+        let daemon = Daemon::new();
+        let file = std::env::temp_dir().join(format!("please-write-{}", std::process::id()));
+        let mut audit = AuditLog::new();
+        let policy = AccessPolicy::new(vec![PermissionScope::FilesystemWrite]);
+        let err = daemon
+            .write_file(
+                &policy,
+                &ApprovalSet::none(),
+                &mut audit,
+                "agent-a",
+                &file,
+                "hello writes",
+                DEFAULT_WRITE_LIMIT_BYTES,
+                1_000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ExecError::NeedsApproval));
+        assert!(!file.exists());
+        let report = daemon
+            .write_file(
+                &policy,
+                &write_approvals(1_000),
+                &mut audit,
+                "agent-a",
+                &file,
+                "hello writes",
+                DEFAULT_WRITE_LIMIT_BYTES,
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(report.len, 12);
+        assert_eq!(report.verification.status, VerificationStatus::Verified);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello writes");
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn write_denies_scopeless_agent_before_approval() {
+        let daemon = Daemon::new();
+        let file = std::env::temp_dir().join(format!("please-wdeny-{}", std::process::id()));
+        let mut audit = AuditLog::new();
+        let err = daemon
+            .write_file(
+                &AccessPolicy::default(),
+                &write_approvals(1_000),
+                &mut audit,
+                "agent-a",
+                &file,
+                "nope",
+                DEFAULT_WRITE_LIMIT_BYTES,
+                1_000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ExecError::Denied { .. }));
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn terminate_needs_approval_then_verifies_absence() {
+        use please_core::VerificationStatus;
+        let daemon = Daemon::new();
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("sleep must exist");
+        let pid = child.id();
+        let mut audit = AuditLog::new();
+        let policy = AccessPolicy::new(vec![PermissionScope::ProcessManage]);
+        let err = daemon
+            .terminate_process(
+                &policy,
+                &ApprovalSet::none(),
+                &mut audit,
+                "agent-a",
+                pid,
+                1_000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ExecError::NeedsApproval));
+        let report = daemon
+            .terminate_process(
+                &policy,
+                &terminate_approvals(1_000),
+                &mut audit,
+                "agent-a",
+                pid,
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(report.pid, pid);
+        assert_eq!(report.verification.status, VerificationStatus::Verified);
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn terminate_unknown_pid_verifies_immediately() {
+        let daemon = Daemon::new();
+        let mut audit = AuditLog::new();
+        let policy = AccessPolicy::new(vec![PermissionScope::ProcessManage]);
+        let report = daemon
+            .terminate_process(
+                &policy,
+                &terminate_approvals(1_000),
+                &mut audit,
+                "agent-a",
+                u32::MAX,
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(report.pid, u32::MAX);
     }
 
     #[test]

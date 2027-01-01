@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 /// Default cap for [`read_text`]: 1 MiB.
 pub const DEFAULT_READ_LIMIT_BYTES: u64 = 1024 * 1024;
 
+/// Default cap for [`write_text`]: 10 MiB.
+pub const DEFAULT_WRITE_LIMIT_BYTES: u64 = 10 * 1024 * 1024;
+
 /// Read-only filesystem failures, with the path attached for audit.
 #[derive(Debug, thiserror::Error)]
 pub enum FsError {
@@ -103,6 +106,43 @@ pub fn read_text(path: &Path, limit_bytes: u64) -> Result<String, FsError> {
 /// See [`read_text`].
 pub fn read_text_default(path: &Path) -> Result<String, FsError> {
     read_text(path, DEFAULT_READ_LIMIT_BYTES)
+}
+
+/// Replace a file's contents with `content`, creating it if missing.
+///
+/// The parent directory must already exist: the daemon never creates
+/// directories implicitly, so agents state their intent with directory
+/// operations instead. Content is fsynced before returning, so a verified
+/// write survived the OS buffer, not just the call.
+///
+/// # Errors
+///
+/// Returns [`FsError`] when content exceeds `limit_bytes`, the parent is
+/// missing, or I/O fails.
+pub fn write_text(path: &Path, content: &str, limit_bytes: u64) -> Result<u64, FsError> {
+    if content.len() as u64 > limit_bytes {
+        return Err(FsError::TooLarge {
+            path: display(path),
+            actual: content.len() as u64,
+            limit: limit_bytes,
+        });
+    }
+    let file = std::fs::File::create(path).map_err(|e| map_io(path, e))?;
+    use std::io::Write as _;
+    (&file)
+        .write_all(content.as_bytes())
+        .map_err(|e| map_io(path, e))?;
+    file.sync_all().map_err(|e| map_io(path, e))?;
+    Ok(content.len() as u64)
+}
+
+/// [`write_text`] with [`DEFAULT_WRITE_LIMIT_BYTES`].
+///
+/// # Errors
+///
+/// See [`write_text`].
+pub fn write_text_default(path: &Path, content: &str) -> Result<u64, FsError> {
+    write_text(path, content, DEFAULT_WRITE_LIMIT_BYTES)
 }
 
 /// Canonicalize, mapping "missing" to [`FsError::NotFound`].
@@ -203,6 +243,37 @@ mod tests {
         let err = read_text(&file, 100).unwrap_err();
         assert!(matches!(err, FsError::InvalidUtf8 { .. }));
         std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn writes_and_replaces_content() {
+        let file = scratch("write.txt");
+        assert_eq!(write_text(&file, "one", 100).unwrap(), 3);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one");
+        assert_eq!(write_text(&file, "two!", 100).unwrap(), 4);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "two!");
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn oversize_write_is_refused_before_touching_disk() {
+        let file = scratch("write-big.txt");
+        let err = write_text(&file, "0123456789", 4).unwrap_err();
+        assert!(matches!(
+            err,
+            FsError::TooLarge {
+                actual: 10,
+                limit: 4,
+                ..
+            }
+        ));
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn write_without_parent_fails() {
+        let err = write_text(&scratch("absent").join("x.txt"), "hi", 100).unwrap_err();
+        assert!(matches!(err, FsError::NotFound { .. }));
     }
 
     #[test]

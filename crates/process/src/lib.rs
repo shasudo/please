@@ -55,27 +55,119 @@ fn fresh_system() -> Option<sysinfo::System> {
     sysinfo::System::new().ok()
 }
 
-/// Fresh snapshot of every visible process, sorted by pid.
+/// Whether a snapshot entry counts as a live process.
+///
+/// Zombies hold no resources: only an un-reaped exit code waiting on its
+/// parent. Reporting them absent keeps `inspect`, `list`, and termination
+/// verification consistent with each other.
+fn is_live(process: &sysinfo::Process) -> bool {
+    !matches!(process.status(), sysinfo::ProcessStatus::Zombie)
+}
+
+/// Fresh snapshot of every live process, sorted by pid.
 #[must_use]
 pub fn list_processes() -> Vec<ProcessInfo> {
     let Some(mut system) = fresh_system() else {
         return Vec::new();
     };
     system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-    let mut processes: Vec<ProcessInfo> =
-        system.processes().values().map(ProcessInfo::from).collect();
+    let mut processes: Vec<ProcessInfo> = system
+        .processes()
+        .values()
+        .filter(|p| is_live(p))
+        .map(ProcessInfo::from)
+        .collect();
     processes.sort_by_key(|p| p.pid);
     processes
 }
 
-/// Fresh lookup of one pid, or `None` when it does not exist.
+/// Fresh lookup of one pid, or `None` when it is absent or a zombie.
 #[must_use]
 pub fn inspect_process(pid: u32) -> Option<ProcessInfo> {
     let mut system = fresh_system()?;
     system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     system
         .process(sysinfo::Pid::from_u32(pid))
+        .filter(|p| is_live(p))
         .map(ProcessInfo::from)
+}
+
+/// Outcome of asking the OS to terminate a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminateOutcome {
+    /// SIGTERM was delivered; the process is exiting.
+    Signalled,
+    /// Nothing to do: the pid was already absent.
+    AlreadyGone,
+}
+
+/// Failures when signalling a process.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TerminateError {
+    /// The OS refused to deliver the signal (permissions, protected process).
+    #[error("signal delivery failed for pid {pid}")]
+    SignalFailed { pid: u32 },
+}
+
+/// Ask the OS to terminate `pid` with SIGTERM.
+///
+/// Idempotent: an already-absent pid reports [`TerminateOutcome::AlreadyGone`]
+/// instead of erroring, so retries and double approvals are safe.
+///
+/// # Errors
+///
+/// Returns [`TerminateError::SignalFailed`] when the signal cannot be
+/// delivered. Delivery is not completion: use [`ProcessAbsent`] to verify.
+pub fn terminate_process(pid: u32) -> Result<TerminateOutcome, TerminateError> {
+    let mut system = match fresh_system() {
+        Some(system) => system,
+        None => {
+            return Err(TerminateError::SignalFailed { pid });
+        }
+    };
+    system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    let Some(process) = system
+        .process(sysinfo::Pid::from_u32(pid))
+        .filter(|p| is_live(p))
+    else {
+        return Ok(TerminateOutcome::AlreadyGone);
+    };
+    match process.kill_with(sysinfo::Signal::Term) {
+        Some(true) => Ok(TerminateOutcome::Signalled),
+        _ => Err(TerminateError::SignalFailed { pid }),
+    }
+}
+
+/// Expect a pid to stay absent. Verifies termination and failed lookups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessAbsent {
+    pid: u32,
+}
+
+impl ProcessAbsent {
+    #[must_use]
+    pub fn new(pid: u32) -> Self {
+        Self { pid }
+    }
+}
+
+impl Check for ProcessAbsent {
+    fn name(&self) -> &str {
+        "process.absent"
+    }
+
+    fn run(&self) -> CheckOutcome {
+        match inspect_process(self.pid) {
+            None => CheckOutcome {
+                passed: true,
+                observed: format!("pid {} absent", self.pid),
+            },
+            Some(info) => CheckOutcome {
+                passed: false,
+                observed: format!("pid {} still present ({})", self.pid, info.name),
+            },
+        }
+    }
 }
 
 impl From<&sysinfo::Process> for ProcessInfo {
@@ -123,5 +215,40 @@ mod tests {
     fn presence_check_passes_for_self_and_fails_for_unknown() {
         assert!(ProcessPresent::new(std::process::id()).run().passed);
         assert!(!ProcessPresent::new(u32::MAX).run().passed);
+    }
+
+    #[test]
+    fn terminate_signals_and_is_idempotent() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("sleep must exist");
+        let pid = child.id();
+        assert_eq!(terminate_process(pid).unwrap(), TerminateOutcome::Signalled);
+        // Wait until the OS reports it gone (bounded): signal delivery is
+        // not completion.
+        let mut gone = false;
+        for _ in 0..100 {
+            if ProcessAbsent::new(pid).run().passed {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(gone, "sleep did not exit after SIGTERM");
+        assert_eq!(
+            terminate_process(pid).unwrap(),
+            TerminateOutcome::AlreadyGone
+        );
+        let _ = child.wait();
+        assert!(ProcessAbsent::new(pid).run().passed);
+    }
+
+    #[test]
+    fn terminate_unknown_pid_is_already_gone() {
+        assert_eq!(
+            terminate_process(u32::MAX).unwrap(),
+            TerminateOutcome::AlreadyGone
+        );
     }
 }
