@@ -2,20 +2,25 @@
 # PLEASE quickstart: prerequisites, build, test, demo, and MCP client setup.
 #
 # Usage:
-#   ./scripts/quickstart.sh [--release] [--install-clients] [--yes]
+#   ./scripts/quickstart.sh [--release] [--install-clients] [--yolo] [--yes]
 #
 #   --release          Build optimized binaries and point client configs at them.
-#   --install-clients  Register please-mcp with detected AI clients
+#   --install-clients  Run `please setup` to install binaries to ~/.local/bin
+#                      and register please-mcp with detected AI clients
 #                      (muse, claude, codex). Without it, the script only
-#                      prints the commands so you can review them first.
+#                      prints the setup command so you can review it first.
+#   --yolo             Forwarded to `please setup`: write PLEASE_YOLO=1 into
+#                      client registrations for clients that gate everything
+#                      themselves. Only with --install-clients.
 #   --yes              Answer yes to the Rust toolchain install prompt.
 #
-# Safe to re-run: builds are incremental, the demo lives in /tmp, and client
-# registration skips servers that already exist.
+# Safe to re-run: builds are incremental, the demo lives in /tmp, and setup
+# converges client registrations instead of duplicating them.
 set -euo pipefail
 
 RELEASE=0
 INSTALL_CLIENTS=0
+YOLO=0
 ASSUME_YES=0
 
 usage() {
@@ -27,6 +32,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --release) RELEASE=1 ;;
         --install-clients) INSTALL_CLIENTS=1 ;;
+        --yolo) YOLO=1 ;;
         --yes|-y) ASSUME_YES=1 ;;
         -h|--help) usage 0 ;;
         *) echo "unknown flag: $1 (see --help)" >&2; exit 1 ;;
@@ -117,50 +123,19 @@ echo "--- operations ---"
 
 # 5. MCP clients -------------------------------------------------------------
 section "5/5 MCP clients"
-echo "server binary: $MCP_BIN"
-echo ""
-echo "Muse:"
-echo "  muse mcp add please --user -- \"$MCP_BIN\""
-echo ""
-echo "Claude Code:"
-echo "  claude mcp add --scope user please -- \"$MCP_BIN\""
-echo ""
-echo "Codex (~/.codex/config.toml):"
-echo "  [mcp_servers.please]"
-echo "  command = \"$MCP_BIN\""
+echo "One command installs the binaries to ~/.local/bin and registers"
+echo "please-mcp with every detected client (muse, claude, codex):"
+echo "  $PLEASE_BIN setup --dry-run   # preview"
+echo "  $PLEASE_BIN setup               # apply (add --yolo for YOLO clients)"
+echo "Re-check health anytime with 'please doctor'."
 echo ""
 
 if [ "$INSTALL_CLIENTS" -eq 1 ]; then
     echo "--- registering with detected clients ---"
-    if need_on_path muse; then
-        if muse mcp get please >/dev/null 2>&1; then
-            echo "muse: already registered, skipped"
-        elif muse mcp add please --user -- "$MCP_BIN"; then
-            echo "muse: registered"
-        else
-            echo "muse: registration failed, use the command above" >&2
-        fi
+    if [ "$YOLO" -eq 1 ]; then
+        "$PLEASE_BIN" setup --yolo
     else
-        echo "muse: CLI not found, skipped"
-    fi
-    if need_on_path claude; then
-        if claude mcp get please >/dev/null 2>&1; then
-            echo "claude: already registered, skipped"
-        elif claude mcp add --scope user please -- "$MCP_BIN"; then
-            echo "claude: registered"
-        else
-            echo "claude: registration failed, use the command above" >&2
-        fi
-    else
-        echo "claude: CLI not found, skipped"
-    fi
-    CODEX_CONFIG="$HOME/.codex/config.toml"
-    if grep -q '^\[mcp_servers\.please\]' "$CODEX_CONFIG" 2>/dev/null; then
-        echo "codex: already registered, skipped"
-    else
-        mkdir -p "$(dirname "$CODEX_CONFIG")"
-        printf '\n[mcp_servers.please]\ncommand = "%s"\n' "$MCP_BIN" >> "$CODEX_CONFIG"
-        echo "codex: registered in $CODEX_CONFIG"
+        "$PLEASE_BIN" setup
     fi
 fi
 

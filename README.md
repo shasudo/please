@@ -38,13 +38,30 @@ Rust toolchain required: https://rustup.rs
 
 ## Use it from your agent
 
+Run `please setup` once: it installs both binaries to `~/.local/bin` and
+registers the MCP server with every agent client it finds (Muse, Claude
+Code, Codex). Preview with `please setup --dry-run`, and re-check health
+anytime with `please doctor`.
+
+If your clients already gate every action themselves (their own YOLO
+switch), add `--yolo`: setup writes `PLEASE_YOLO=1` into each client
+registration so PLEASE stops re-asking. Re-running setup without `--yolo`
+removes it again. Every YOLO decision is still audited, and `system info`
+reports `yolo: true`.
+
+Manual fallback, if you prefer to register by hand: use the installed
+binary (write out your home directory in full — clients do not expand `~`),
+not the build directory:
+
 | Client | Setup |
 |---|---|
-| Muse | `muse mcp add please --user -- /path/to/please-mcp` |
-| Claude Code | `claude mcp add --scope user please -- /path/to/please-mcp` |
-| Codex | Add `[mcp_servers.please]` with `command = "/path/to/please-mcp"` to `~/.codex/config.toml` |
+| Muse | `muse mcp add please --user -- ~/.local/bin/please-mcp` |
+| Claude Code | `claude mcp add --scope user please -- ~/.local/bin/please-mcp` |
+| Codex | Add `[mcp_servers.please]` with `command = "~/.local/bin/please-mcp"` to `~/.codex/config.toml` |
 
-Use the absolute path to your built binary (`target/debug/please-mcp`, or `target/release/please-mcp` after `--release`). Reads work immediately; writes, termination, directory creation, and app launching need a human approval, which MCP callers cannot mint — the agent should ask you, and you approve with the CLI (`--approve`) or a future approval UI.
+Reads work immediately; writes, termination, directory creation, and app
+launching need a human approval: approve each with the CLI (`--approve`), or
+grant standing approval once with `please setup --yolo`.
 
 ### YOLO mode
 

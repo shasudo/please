@@ -8,6 +8,8 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
+
+mod setup;
 use please_core::registry::PermissionScope;
 use please_daemon::Daemon;
 use please_fs::{DEFAULT_READ_LIMIT_BYTES, DEFAULT_WRITE_LIMIT_BYTES};
@@ -58,6 +60,17 @@ enum Command {
         #[command(subcommand)]
         action: OperationAction,
     },
+    /// Install binaries and register the MCP server with detected clients.
+    Setup {
+        /// Grant agents standing approval (PLEASE_YOLO=1) in client configs.
+        #[arg(long)]
+        yolo: bool,
+        /// Print the plan without changing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Check installation and client registrations, with repairs.
+    Doctor,
 }
 
 #[derive(Subcommand, Debug)]
@@ -319,6 +332,48 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             )?;
             println!("launched {app}, pids: {:?}", report.pids);
         }
+        Command::Setup { yolo, dry_run } => {
+            let home = std::env::var("HOME")
+                .map(PathBuf::from)
+                .map_err(|_| anyhow::anyhow!("HOME is not set"))?;
+            let exe = std::env::current_exe()?;
+            let exe_dir = exe
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("current executable has no parent directory"))?;
+            for line in setup::run_setup(
+                &home,
+                exe_dir,
+                &setup::RealRunner,
+                &setup::SetupOptions { yolo },
+                dry_run,
+            )? {
+                println!("{line}");
+            }
+        }
+        Command::Doctor => {
+            let home = std::env::var("HOME")
+                .map(PathBuf::from)
+                .map_err(|_| anyhow::anyhow!("HOME is not set"))?;
+            let want_yolo = please_security::approval::yolo_enabled();
+            let mut failed = 0;
+            for check in setup::run_doctor(&home, &setup::RealRunner, want_yolo) {
+                println!(
+                    "{}  {:<8} {}",
+                    check.status.label(),
+                    check.name,
+                    check.detail
+                );
+                if let Some(fix) = &check.fix {
+                    println!("           fix: {fix}");
+                }
+                if check.status == setup::Status::Fail {
+                    failed += 1;
+                }
+            }
+            if failed > 0 {
+                anyhow::bail!("{failed} check(s) need attention");
+            }
+        }
         Command::Operations {
             action: OperationAction::List,
         } => {
@@ -393,6 +448,28 @@ mod tests {
                 action: OperationAction::List
             }
         ));
+    }
+
+    #[test]
+    fn parses_setup_and_doctor() {
+        let cli = Cli::try_parse_from(["please", "setup", "--yolo", "--dry-run"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Setup {
+                yolo: true,
+                dry_run: true
+            }
+        ));
+        let cli = Cli::try_parse_from(["please", "setup"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Setup {
+                yolo: false,
+                dry_run: false
+            }
+        ));
+        let cli = Cli::try_parse_from(["please", "doctor"]).unwrap();
+        assert!(matches!(cli.command, Command::Doctor));
     }
 
     #[test]
