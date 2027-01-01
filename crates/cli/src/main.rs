@@ -23,6 +23,10 @@ use please_security::policy::AccessPolicy;
     about = "Local-first computer-control infrastructure"
 )]
 struct Cli {
+    /// SQLite file for the durable audit log. Without it, audit entries live
+    /// only for the duration of the command.
+    #[arg(long, global = true)]
+    audit_db: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -157,7 +161,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     let daemon = Daemon::new();
     let policy = full_policy();
     let none = ApprovalSet::none();
-    let mut audit = AuditLog::new();
+    let mut audit = match &cli.audit_db {
+        Some(path) => AuditLog::open_persistent(path)?,
+        None => AuditLog::new(),
+    };
     let now = now_unix_secs();
 
     match cli.command {
@@ -246,6 +253,15 @@ fn run(cli: Cli) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_global_audit_db_flag() {
+        let cli = Cli::try_parse_from(["please", "--audit-db", "/tmp/audit.db", "system", "info"])
+            .unwrap();
+        assert_eq!(cli.audit_db, Some(PathBuf::from("/tmp/audit.db")));
+        let cli = Cli::try_parse_from(["please", "system", "info"]).unwrap();
+        assert_eq!(cli.audit_db, None);
+    }
 
     #[test]
     fn parses_system_info() {

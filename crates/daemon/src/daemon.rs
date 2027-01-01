@@ -13,7 +13,7 @@ use please_operations::operation::{LifecycleError, Operation, OperationId};
 use please_operations::state::OperationState;
 use please_process::{ProcessAbsent, ProcessInfo, ProcessPresent};
 use please_security::approval::ApprovalSet;
-use please_security::audit::AuditLog;
+use please_security::audit::{AuditLog, StoreError};
 use please_security::engine::{authorize, Decision};
 use please_security::policy::AccessPolicy;
 use please_verification::check::Check;
@@ -50,6 +50,9 @@ pub enum ExecError {
     /// Execution itself failed.
     #[error(transparent)]
     Fs(#[from] FsError),
+    /// The audit store failed; the operation stops unaudited.
+    #[error(transparent)]
+    Store(#[from] StoreError),
     /// Termination signalling failed.
     #[error(transparent)]
     Terminate(#[from] please_process::TerminateError),
@@ -210,7 +213,7 @@ impl Daemon {
     ///
     /// # Errors
     ///
-    /// Returns [`RegistryError::Unknown`] for unregistered names.
+    /// Returns [`ExecError`] for unregistered names or audit store failures.
     pub fn authorize_and_audit(
         &self,
         policy: &AccessPolicy,
@@ -219,8 +222,10 @@ impl Daemon {
         actor: &str,
         audit: &mut AuditLog,
         now_secs: u64,
-    ) -> Result<Decision, RegistryError> {
-        let decision = self.authorize(policy, approvals, name, now_secs)?;
+    ) -> Result<Decision, ExecError> {
+        let decision = self
+            .authorize(policy, approvals, name, now_secs)
+            .map_err(StartError::from)?;
         let (label, detail) = match &decision {
             Decision::Allow => ("allow", "scopes covered".to_string()),
             Decision::Deny { missing } => {
@@ -232,7 +237,7 @@ impl Daemon {
                 "risk level requires explicit approval".to_string(),
             ),
         };
-        audit.record(actor, name, label, &detail);
+        audit.record(actor, name, label, &detail)?;
         Ok(decision)
     }
 
@@ -290,16 +295,16 @@ impl Daemon {
                     name,
                     "deny",
                     &format!("missing scopes: {}", scopes.join(", ")),
-                );
+                )?;
                 Err(ExecError::Denied { missing })
             }
             Decision::NeedsApproval => {
                 operation.transition(OperationState::ApprovalPending, now_secs)?;
-                audit.record(actor, name, "needs_approval", "explicit approval required");
+                audit.record(actor, name, "needs_approval", "explicit approval required")?;
                 Err(ExecError::NeedsApproval)
             }
             Decision::Allow => {
-                audit.record(actor, name, "allow", "scopes covered");
+                audit.record(actor, name, "allow", "scopes covered")?;
                 operation.transition(OperationState::Authorized, now_secs)?;
                 Ok(operation)
             }
@@ -344,12 +349,12 @@ impl Daemon {
                     NAME,
                     "allow",
                     &format!("inspected {}", meta.path.display()),
-                );
+                )?;
                 Ok(meta)
             }
             Err(e) => {
                 operation.transition(OperationState::Failed, now_secs)?;
-                audit.record(actor, NAME, "failed", &e.to_string());
+                audit.record(actor, NAME, "failed", &e.to_string())?;
                 Err(ExecError::Fs(e))
             }
         }
@@ -395,7 +400,7 @@ impl Daemon {
                 NAME,
                 "failed",
                 &format!("verification: {:?}", verification.status),
-            );
+            )?;
             return Err(ExecError::Unverified {
                 status: verification.status,
             });
@@ -406,7 +411,7 @@ impl Daemon {
             NAME,
             "allow",
             &format!("listed {} processes, verified", processes.len()),
-        );
+        )?;
         Ok(ProcessListReport {
             processes,
             verification,
@@ -442,7 +447,7 @@ impl Daemon {
         operation.transition(OperationState::Executing, now_secs)?;
         let Some(info) = please_process::inspect_process(pid) else {
             operation.transition(OperationState::Failed, now_secs)?;
-            audit.record(actor, NAME, "failed", &format!("no such pid: {pid}"));
+            audit.record(actor, NAME, "failed", &format!("no such pid: {pid}"))?;
             return Err(ExecError::NotFound {
                 what: format!("process {pid}"),
             });
@@ -459,7 +464,7 @@ impl Daemon {
                 NAME,
                 "failed",
                 &format!("verification: {:?}", verification.status),
-            );
+            )?;
             return Err(ExecError::Unverified {
                 status: verification.status,
             });
@@ -470,7 +475,7 @@ impl Daemon {
             NAME,
             "allow",
             &format!("inspected pid {pid}, verified"),
-        );
+        )?;
         Ok(ProcessInspectReport {
             process: info,
             verification,
@@ -512,7 +517,7 @@ impl Daemon {
             Ok(content) => content,
             Err(e) => {
                 operation.transition(OperationState::Failed, now_secs)?;
-                audit.record(actor, NAME, "failed", &e.to_string());
+                audit.record(actor, NAME, "failed", &e.to_string())?;
                 return Err(ExecError::Fs(e));
             }
         };
@@ -532,7 +537,7 @@ impl Daemon {
                 NAME,
                 "failed",
                 &format!("verification: {:?}", verification.status),
-            );
+            )?;
             return Err(ExecError::Unverified {
                 status: verification.status,
             });
@@ -543,7 +548,7 @@ impl Daemon {
             NAME,
             "allow",
             &format!("read {} bytes, verified", content.len()),
-        );
+        )?;
 
         Ok(FileReadReport {
             path: canonical,
@@ -590,7 +595,7 @@ impl Daemon {
             Ok(_) => {}
             Err(e) => {
                 operation.transition(OperationState::Failed, now_secs)?;
-                audit.record(actor, NAME, "failed", &e.to_string());
+                audit.record(actor, NAME, "failed", &e.to_string())?;
                 return Err(ExecError::Fs(e));
             }
         }
@@ -609,7 +614,7 @@ impl Daemon {
                 NAME,
                 "failed",
                 &format!("verification: {:?}", verification.status),
-            );
+            )?;
             return Err(ExecError::Unverified {
                 status: verification.status,
             });
@@ -620,7 +625,7 @@ impl Daemon {
             NAME,
             "allow",
             &format!("wrote {} bytes, verified", content.len()),
-        );
+        )?;
         Ok(FileWriteReport {
             path: canonical,
             len: content.len() as u64,
@@ -662,7 +667,7 @@ impl Daemon {
             Ok(_) => {}
             Err(e) => {
                 operation.transition(OperationState::Failed, now_secs)?;
-                audit.record(actor, NAME, "failed", &e.to_string());
+                audit.record(actor, NAME, "failed", &e.to_string())?;
                 return Err(ExecError::Terminate(e));
             }
         }
@@ -687,7 +692,7 @@ impl Daemon {
                 NAME,
                 "failed",
                 &format!("pid {pid} still present after timeout"),
-            );
+            )?;
             return Err(ExecError::Unverified {
                 status: verification.status,
             });
@@ -698,7 +703,7 @@ impl Daemon {
             NAME,
             "allow",
             &format!("terminated pid {pid}, verified absent"),
-        );
+        )?;
         Ok(TerminateReport { pid, verification })
     }
 
