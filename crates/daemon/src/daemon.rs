@@ -18,7 +18,7 @@ use please_security::engine::{authorize, Decision};
 use please_security::policy::AccessPolicy;
 use please_verification::check::Check;
 use please_verification::check::{FileContentsEqual, PathExists};
-use please_verification::verification::{verify_with_timeout, VerificationReport};
+use please_verification::verification::{verify_with_timeout, CheckResult, VerificationReport};
 use std::time::{Duration, Instant};
 
 /// Failures when accepting a new operation.
@@ -59,6 +59,12 @@ pub enum ExecError {
     /// Launching the application failed.
     #[error("launch failed: {reason}")]
     Launch { reason: String },
+    /// Terminal execution itself failed.
+    #[error(transparent)]
+    Terminal(#[from] please_terminal::TerminalError),
+    /// The command outlived its timeout and was killed.
+    #[error("command timed out and was killed")]
+    TimedOut,
     /// Post-execution checks did not verify the outcome.
     #[error("unverified outcome: {status:?}")]
     Unverified { status: VerificationStatus },
@@ -122,6 +128,30 @@ pub struct LaunchReport {
     /// Pids matching the application after launch.
     pub pids: Vec<u32>,
     /// Appearance re-observation evidence.
+    pub verification: VerificationReport,
+}
+
+/// What a verified `terminal.exec` observed.
+///
+/// A nonzero exit code is reported data, not failure: verification means
+/// the OS reaped the child, not that the command "succeeded".
+#[derive(Debug, Clone)]
+pub struct ExecReport {
+    /// Program as requested.
+    pub program: String,
+    /// Resolved executable that ran.
+    pub resolved: std::path::PathBuf,
+    /// Reaped exit code, or `None` when killed by a signal.
+    pub exit_code: Option<i32>,
+    /// Capped standard output.
+    pub stdout: String,
+    /// Whether standard output exceeded the cap.
+    pub stdout_truncated: bool,
+    /// Capped standard error.
+    pub stderr: String,
+    /// Whether standard error exceeded the cap.
+    pub stderr_truncated: bool,
+    /// Exit reaping evidence.
     pub verification: VerificationReport,
 }
 
@@ -214,6 +244,12 @@ impl Daemon {
                 "Launch a macOS application, optionally opening a path.",
                 vec![PermissionScope::ApplicationLaunch],
                 RiskLevel::Medium,
+            ),
+            (
+                "terminal.exec",
+                "Execute a program with argv, timeout, and output caps (no shell).",
+                vec![PermissionScope::TerminalExec],
+                RiskLevel::High,
             ),
         ];
         let mut registry = CapabilityRegistry::new();
@@ -971,6 +1007,105 @@ impl Daemon {
         })
     }
 
+    /// Run `terminal.exec` end to end: authorize, execute, verify, audit.
+    ///
+    /// Verification is first-hand: the exit status was reaped from the OS,
+    /// not assumed. A nonzero code verifies the same way — it is reported
+    /// data about a run that happened, not a failed operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] for denied scopes, missing approvals, spawn
+    /// failures, or a timeout kill.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_command(
+        &self,
+        policy: &AccessPolicy,
+        approvals: &ApprovalSet,
+        audit: &mut AuditLog,
+        actor: &str,
+        request: &please_terminal::ExecRequest,
+        now_secs: u64,
+    ) -> Result<ExecReport, ExecError> {
+        const NAME: &str = "terminal.exec";
+        let mut operation = self.track_allow(
+            NAME,
+            serde_json::json!({
+                "program": request.program,
+                "args": request.args,
+                "cwd": request.cwd,
+                "env_add": request.env_add,
+                "timeout_secs": request.timeout.as_secs(),
+                "output_limit": request.output_limit,
+            }),
+            policy,
+            approvals,
+            audit,
+            actor,
+            now_secs,
+        )?;
+        operation.transition(OperationState::Executing, now_secs)?;
+        let outcome = match please_terminal::run(request) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                operation.transition(OperationState::Failed, now_secs)?;
+                audit.save_operation(&operation)?;
+                audit.record(actor, NAME, "failed", &e.to_string())?;
+                return Err(ExecError::Terminal(e));
+            }
+        };
+        if outcome.timed_out {
+            operation.transition(OperationState::TimedOut, now_secs)?;
+            audit.save_operation(&operation)?;
+            audit.record(
+                actor,
+                NAME,
+                "timed_out",
+                &format!("killed after {}s", request.timeout.as_secs()),
+            )?;
+            return Err(ExecError::TimedOut);
+        }
+        operation.transition(OperationState::Verifying, now_secs)?;
+        let observed = match outcome.exit_code {
+            Some(code) => format!(
+                "exit code {code} reaped from {}",
+                outcome.resolved.display()
+            ),
+            None => format!("signaled child reaped from {}", outcome.resolved.display()),
+        };
+        let verification = VerificationReport {
+            status: VerificationStatus::Verified,
+            results: vec![CheckResult {
+                name: "exit.reaped".to_string(),
+                passed: true,
+                observed,
+            }],
+            elapsed_ms: 0,
+        };
+        operation.transition(OperationState::Verified, now_secs)?;
+        audit.save_operation(&operation)?;
+        audit.record(
+            actor,
+            NAME,
+            "allow",
+            &format!(
+                "exit {:?}, output {} bytes, verified",
+                outcome.exit_code,
+                outcome.stdout.len() + outcome.stderr.len()
+            ),
+        )?;
+        Ok(ExecReport {
+            program: request.program.clone(),
+            resolved: outcome.resolved,
+            exit_code: outcome.exit_code,
+            stdout: outcome.stdout,
+            stdout_truncated: outcome.stdout_truncated,
+            stderr: outcome.stderr,
+            stderr_truncated: outcome.stderr_truncated,
+            verification,
+        })
+    }
+
     /// Whether this machine is a platform the daemon supports.
     #[must_use]
     pub fn platform_status(&self) -> VerificationStatus {
@@ -1001,7 +1136,7 @@ mod tests {
     #[test]
     fn ships_with_read_and_write_capabilities() {
         let daemon = Daemon::new();
-        assert_eq!(daemon.registry().len(), 8);
+        assert_eq!(daemon.registry().len(), 9);
         for name in [
             "system.info",
             "filesystem.inspect",
@@ -1011,9 +1146,131 @@ mod tests {
             "process.manage",
             "filesystem.create-dir",
             "application.launch",
+            "terminal.exec",
         ] {
             assert!(daemon.registry().get(name).is_some(), "{name} missing");
         }
+    }
+
+    fn exec_approvals(now: u64) -> ApprovalSet {
+        use please_security::approval::Approval;
+        ApprovalSet::new(vec![Approval::new("terminal.exec", now, 300)])
+    }
+
+    fn exec_policy() -> AccessPolicy {
+        AccessPolicy::new(vec![PermissionScope::TerminalExec])
+    }
+
+    #[test]
+    fn exec_needs_approval_then_verifies() {
+        use please_core::VerificationStatus;
+        let _env = lock_env();
+        let daemon = Daemon::new();
+        let mut audit = AuditLog::new();
+        let request = please_terminal::ExecRequest::new("/bin/echo", vec!["hi".to_string()]);
+        let err = daemon
+            .execute_command(
+                &exec_policy(),
+                &ApprovalSet::none(),
+                &mut audit,
+                "cli",
+                &request,
+                1_000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ExecError::NeedsApproval));
+        let report = daemon
+            .execute_command(
+                &exec_policy(),
+                &exec_approvals(1_000),
+                &mut audit,
+                "cli",
+                &request,
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(report.exit_code, Some(0));
+        assert_eq!(report.stdout, "hi\n");
+        assert_eq!(report.verification.status, VerificationStatus::Verified);
+        assert!(report
+            .verification
+            .results
+            .iter()
+            .any(|r| r.name == "exit.reaped" && r.passed));
+    }
+
+    #[test]
+    fn exec_denies_scopeless_agents_before_approval() {
+        let _env = lock_env();
+        let daemon = Daemon::new();
+        let mut audit = AuditLog::new();
+        let policy = AccessPolicy::new(vec![PermissionScope::SystemRead]);
+        let request = please_terminal::ExecRequest::new("/bin/echo", vec!["hi".to_string()]);
+        let err = daemon
+            .execute_command(
+                &policy,
+                &exec_approvals(1_000),
+                &mut audit,
+                "cli",
+                &request,
+                1_000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ExecError::Denied { .. }));
+    }
+
+    #[test]
+    fn exec_reports_nonzero_and_missing_without_shell() {
+        use please_core::VerificationStatus;
+        let _env = lock_env();
+        let daemon = Daemon::new();
+        let mut audit = AuditLog::new();
+        let request = please_terminal::ExecRequest::new("/usr/bin/false", vec![]);
+        let report = daemon
+            .execute_command(
+                &exec_policy(),
+                &exec_approvals(1_000),
+                &mut audit,
+                "cli",
+                &request,
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(report.exit_code, Some(1));
+        assert_eq!(report.verification.status, VerificationStatus::Verified);
+        let request = please_terminal::ExecRequest::new("no-such-please-program", vec![]);
+        let err = daemon
+            .execute_command(
+                &exec_policy(),
+                &exec_approvals(1_000),
+                &mut audit,
+                "cli",
+                &request,
+                1_000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ExecError::Terminal(_)));
+    }
+
+    #[test]
+    fn exec_timeout_kills_and_marks_timed_out() {
+        let _env = lock_env();
+        let daemon = Daemon::new();
+        let mut audit = AuditLog::new();
+        let mut request = please_terminal::ExecRequest::new("/bin/sleep", vec!["30".to_string()]);
+        request.timeout = std::time::Duration::from_secs(1);
+        let err = daemon
+            .execute_command(
+                &exec_policy(),
+                &exec_approvals(1_000),
+                &mut audit,
+                "cli",
+                &request,
+                1_000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ExecError::TimedOut));
+        assert!(audit.entries().iter().any(|e| e.decision == "timed_out"));
     }
 
     fn write_approvals(now: u64) -> ApprovalSet {

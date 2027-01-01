@@ -14,6 +14,7 @@ please-core = { path = "../core" }
 please-daemon = { path = "../daemon" }
 please-fs = { path = "../fs" }
 please-security = { path = "../security" }
+please-terminal = { path = "../terminal" }
 rmcp = { version = "3", features = ["server", "macros", "schemars", "transport-io"] }
 serde.workspace = true
 serde_json.workspace = true

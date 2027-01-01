@@ -55,6 +55,11 @@ enum Command {
         #[command(subcommand)]
         action: AppAction,
     },
+    /// Controlled program execution.
+    Terminal {
+        #[command(subcommand)]
+        action: TerminalAction,
+    },
     /// Stored operation history. Needs --audit-db: the file that holds them.
     Operations {
         #[command(subcommand)]
@@ -111,6 +116,31 @@ enum AppAction {
         #[arg(long)]
         expect: String,
         /// I, the human running this, approve this medium-risk operation.
+        #[arg(long)]
+        approve: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum TerminalAction {
+    /// Execute a program with argv (no shell), a timeout, and output caps
+    /// (needs --approve).
+    Exec {
+        /// Executable name or path. No shell: metacharacters are data.
+        program: String,
+        /// Arguments passed untouched to the executable.
+        args: Vec<String>,
+        /// Working directory. Must exist.
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Wall-clock budget in seconds (1-600). The child is killed past it.
+        #[arg(long, default_value_t = 60)]
+        timeout_secs: u64,
+        /// Extra KEY=VALUE pairs layered over the inherited environment.
+        /// Repeatable.
+        #[arg(long = "env")]
+        env: Vec<String>,
+        /// I, the human running this, approve this high-risk operation.
         #[arg(long)]
         approve: bool,
     },
@@ -201,6 +231,7 @@ fn full_policy() -> AccessPolicy {
         PermissionScope::FilesystemWrite,
         PermissionScope::ProcessManage,
         PermissionScope::ApplicationLaunch,
+        PermissionScope::TerminalExec,
     ])
 }
 
@@ -374,6 +405,59 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 anyhow::bail!("{failed} check(s) need attention");
             }
         }
+        Command::Terminal {
+            action:
+                TerminalAction::Exec {
+                    program,
+                    args,
+                    cwd,
+                    timeout_secs,
+                    env,
+                    approve,
+                },
+        } => {
+            if timeout_secs == 0 || timeout_secs > please_terminal::MAX_TIMEOUT_SECS {
+                anyhow::bail!(
+                    "timeout_secs must be 1..={}",
+                    please_terminal::MAX_TIMEOUT_SECS
+                );
+            }
+            let mut env_add = Vec::new();
+            for pair in &env {
+                let (key, value) = pair
+                    .split_once('=')
+                    .ok_or_else(|| anyhow::anyhow!("env must be KEY=VALUE, got {pair:?}"))?;
+                if key.is_empty() {
+                    anyhow::bail!("env must be KEY=VALUE, got {pair:?}");
+                }
+                env_add.push((key.to_string(), value.to_string()));
+            }
+            let approvals = human_approval("terminal.exec", approve, now);
+            let request = please_terminal::ExecRequest {
+                program: program.clone(),
+                args,
+                cwd,
+                env_add,
+                timeout: std::time::Duration::from_secs(timeout_secs),
+                output_limit: please_terminal::OUTPUT_LIMIT_BYTES,
+            };
+            let report =
+                daemon.execute_command(&policy, &approvals, &mut audit, "cli", &request, now)?;
+            println!(
+                "exit: {}",
+                report
+                    .exit_code
+                    .map_or("(signaled)".to_string(), |code| code.to_string())
+            );
+            if report.stdout_truncated || report.stderr_truncated {
+                println!("(output truncated to the per-stream cap)");
+            }
+            use std::io::Write as _;
+            let _ = write!(std::io::stdout().lock(), "{}", report.stdout);
+            if !report.stderr.is_empty() {
+                eprintln!("stderr:\n{}", report.stderr);
+            }
+        }
         Command::Operations {
             action: OperationAction::List,
         } => {
@@ -470,6 +554,46 @@ mod tests {
         ));
         let cli = Cli::try_parse_from(["please", "doctor"]).unwrap();
         assert!(matches!(cli.command, Command::Doctor));
+    }
+
+    #[test]
+    fn parses_terminal_exec() {
+        let cli = Cli::try_parse_from([
+            "please",
+            "terminal",
+            "exec",
+            "echo",
+            "hi",
+            "--cwd",
+            "/tmp",
+            "--timeout-secs",
+            "10",
+            "--env",
+            "FOO=bar",
+            "--approve",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Terminal {
+                action:
+                    TerminalAction::Exec {
+                        program,
+                        args,
+                        cwd,
+                        timeout_secs,
+                        env,
+                        approve,
+                    },
+            } => {
+                assert_eq!(program, "echo");
+                assert_eq!(args, vec!["hi".to_string()]);
+                assert_eq!(cwd, Some(PathBuf::from("/tmp")));
+                assert_eq!(timeout_secs, 10);
+                assert_eq!(env, vec!["FOO=bar".to_string()]);
+                assert!(approve);
+            }
+            _ => panic!("wrong subcommand"),
+        }
     }
 
     #[test]
@@ -576,6 +700,7 @@ mod tests {
         assert!(policy.covers(&[PermissionScope::FilesystemWrite]));
         assert!(policy.covers(&[PermissionScope::ProcessManage]));
         assert!(policy.covers(&[PermissionScope::ApplicationLaunch]));
+        assert!(policy.covers(&[PermissionScope::TerminalExec]));
         assert!(!policy.covers(&[PermissionScope::SecurityManage]));
     }
 

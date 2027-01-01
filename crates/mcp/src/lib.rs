@@ -57,6 +57,21 @@ pub struct WriteParams {
     pub limit_bytes: Option<u64>,
 }
 
+/// Parameters for `terminal_exec`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ExecParams {
+    /// Executable name or path. No shell: metacharacters are data.
+    pub program: String,
+    /// Arguments passed untouched. Defaults to none.
+    pub args: Option<Vec<String>>,
+    /// Working directory. Must exist. Defaults to the server's.
+    pub cwd: Option<String>,
+    /// Wall-clock budget in seconds, 1-600. Defaults to 60.
+    pub timeout_secs: Option<u64>,
+    /// Extra KEY=VALUE pairs over the inherited environment.
+    pub env: Option<Vec<String>>,
+}
+
 /// Parameters for `process_terminate`.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct TerminateParams {
@@ -109,6 +124,7 @@ impl PleaseMcp {
             PermissionScope::FilesystemWrite,
             PermissionScope::ProcessManage,
             PermissionScope::ApplicationLaunch,
+            PermissionScope::TerminalExec,
         ])
     }
 
@@ -365,6 +381,73 @@ impl PleaseMcp {
         })
         .to_string())
     }
+
+    /// Execute a program with argv (no shell), a timeout, and output caps.
+    /// Needs a human approval, which MCP callers cannot mint: without one
+    /// the tool reports approval is required. A nonzero exit is reported
+    /// data, not failure; verification means the OS reaped the child.
+    #[tool(
+        description = "Execute a program with argv (no shell), a timeout, and output caps. Requires a human approval unless PLEASE_YOLO mode is on."
+    )]
+    fn terminal_exec(
+        &self,
+        Parameters(request): Parameters<ExecParams>,
+    ) -> Result<String, McpError> {
+        let timeout_secs = request.timeout_secs.unwrap_or(60);
+        if timeout_secs == 0 || timeout_secs > please_terminal::MAX_TIMEOUT_SECS {
+            return Err(McpError::invalid_params(
+                format!(
+                    "timeout_secs must be 1..={}",
+                    please_terminal::MAX_TIMEOUT_SECS
+                ),
+                None,
+            ));
+        }
+        let mut env_add = Vec::new();
+        for pair in request.env.unwrap_or_default() {
+            let (key, value) = pair.split_once('=').ok_or_else(|| {
+                McpError::invalid_params(format!("env must be KEY=VALUE, got {pair:?}"), None)
+            })?;
+            if key.is_empty() {
+                return Err(McpError::invalid_params(
+                    format!("env must be KEY=VALUE, got {pair:?}"),
+                    None,
+                ));
+            }
+            env_add.push((key.to_string(), value.to_string()));
+        }
+        let mut audit = AuditLog::new();
+        let exec = please_terminal::ExecRequest {
+            program: request.program.clone(),
+            args: request.args.unwrap_or_default(),
+            cwd: request.cwd.map(std::path::PathBuf::from),
+            env_add,
+            timeout: std::time::Duration::from_secs(timeout_secs),
+            output_limit: please_terminal::OUTPUT_LIMIT_BYTES,
+        };
+        let report = self
+            .daemon
+            .execute_command(
+                &Self::full_policy(),
+                &ApprovalSet::none(),
+                &mut audit,
+                "mcp",
+                &exec,
+                now_unix_secs(),
+            )
+            .map_err(Self::protocol_error)?;
+        Ok(serde_json::json!({
+            "program": report.program,
+            "resolved": report.resolved.display().to_string(),
+            "exit_code": report.exit_code,
+            "stdout": report.stdout,
+            "stdout_truncated": report.stdout_truncated,
+            "stderr": report.stderr,
+            "stderr_truncated": report.stderr_truncated,
+            "verification": format!("{:?}", report.verification.status),
+        })
+        .to_string())
+    }
 }
 
 #[cfg(test)]
@@ -432,6 +515,7 @@ mod tests {
         assert!(policy.covers(&[PermissionScope::FilesystemWrite]));
         assert!(policy.covers(&[PermissionScope::ProcessManage]));
         assert!(policy.covers(&[PermissionScope::ApplicationLaunch]));
+        assert!(policy.covers(&[PermissionScope::TerminalExec]));
         assert!(!policy.covers(&[PermissionScope::SecurityManage]));
     }
 
@@ -467,6 +551,40 @@ mod tests {
             }))
             .unwrap_err();
         assert!(err.to_string().contains("approval"));
+    }
+
+    #[test]
+    fn exec_tool_requires_approval_and_validates_input() {
+        let err = service()
+            .terminal_exec(Parameters(ExecParams {
+                program: "/bin/echo".to_string(),
+                args: Some(vec!["hi".to_string()]),
+                cwd: None,
+                timeout_secs: None,
+                env: None,
+            }))
+            .unwrap_err();
+        assert!(err.to_string().contains("approval"));
+        let err = service()
+            .terminal_exec(Parameters(ExecParams {
+                program: "/bin/echo".to_string(),
+                args: None,
+                cwd: None,
+                timeout_secs: Some(0),
+                env: None,
+            }))
+            .unwrap_err();
+        assert!(err.to_string().contains("timeout_secs"));
+        let err = service()
+            .terminal_exec(Parameters(ExecParams {
+                program: "/bin/echo".to_string(),
+                args: None,
+                cwd: None,
+                timeout_secs: None,
+                env: Some(vec!["NOEQUALS".to_string()]),
+            }))
+            .unwrap_err();
+        assert!(err.to_string().contains("KEY=VALUE"));
     }
 
     #[test]

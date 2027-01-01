@@ -117,6 +117,7 @@ rm -rf /tmp/please-quickstart
 "$PLEASE_BIN" --audit-db "$DEMO_DB" fs mkdir "$DEMO_DIR" --approve
 "$PLEASE_BIN" --audit-db "$DEMO_DB" fs write "$DEMO_DIR/README.md" "# my project" --approve
 "$PLEASE_BIN" --audit-db "$DEMO_DB" fs read "$DEMO_DIR/README.md"
+"$PLEASE_BIN" --audit-db "$DEMO_DB" terminal exec echo "hello from PLEASE" --approve
 echo ""
 echo "--- operations ---"
 "$PLEASE_BIN" --audit-db "$DEMO_DB" operations list

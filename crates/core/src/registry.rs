@@ -46,6 +46,7 @@ pub enum PermissionScope {
     FilesystemWrite,
     ProcessRead,
     ProcessManage,
+    TerminalExec,
     PackageInstall,
     ApplicationLaunch,
     ApplicationControl,
@@ -67,6 +68,7 @@ impl PermissionScope {
             Self::FilesystemWrite => "filesystem.write",
             Self::ProcessRead => "process.read",
             Self::ProcessManage => "process.manage",
+            Self::TerminalExec => "terminal.exec",
             Self::PackageInstall => "package.install",
             Self::ApplicationLaunch => "application.launch",
             Self::ApplicationControl => "application.control",
@@ -346,5 +348,6 @@ mod tests {
             "application.control"
         );
         assert_eq!(PermissionScope::SecurityManage.as_str(), "security.manage");
+        assert_eq!(PermissionScope::TerminalExec.as_str(), "terminal.exec");
     }
 }
