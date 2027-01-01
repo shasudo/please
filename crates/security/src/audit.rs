@@ -94,6 +94,10 @@ impl AuditLog {
                 path: path.display().to_string(),
                 reason: e.to_string(),
             })?;
+        please_operations::ensure_schema(&connection).map_err(|e| StoreError::Setup {
+            path: path.display().to_string(),
+            reason: e.to_string(),
+        })?;
         let mut entries = Vec::new();
         {
             let mut statement = connection
@@ -169,6 +173,43 @@ impl AuditLog {
         }
         self.entries.push(entry);
         Ok(())
+    }
+
+    /// Save a terminal operation to the durable store. In-memory logs accept
+    /// and immediately drop it: without a database there is nowhere durable
+    /// to put it, and that mode documents itself as non-persistent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the durable write fails.
+    pub fn save_operation(
+        &self,
+        operation: &please_operations::Operation,
+    ) -> Result<(), StoreError> {
+        if let Some(connection) = &self.connection {
+            please_operations::save_operation(connection, operation).map_err(|e| {
+                StoreError::Io {
+                    reason: e.to_string(),
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Load every stored operation, oldest id first. Empty for in-memory logs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the durable read fails.
+    pub fn load_operations(&self) -> Result<Vec<please_operations::StoredOperation>, StoreError> {
+        match &self.connection {
+            Some(connection) => {
+                please_operations::load_operations(connection).map_err(|e| StoreError::Io {
+                    reason: e.to_string(),
+                })
+            }
+            None => Ok(Vec::new()),
+        }
     }
 
     /// All entries, oldest first.
@@ -255,6 +296,45 @@ mod tests {
             .unwrap();
         assert_eq!(mode.to_lowercase(), "wal");
         drop(log);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn operations_round_trip_through_audit_db() {
+        use please_operations::{Operation, OperationId, OperationState};
+        let path = scratch_db("ops");
+        let _ = std::fs::remove_file(&path);
+        let mut operation = Operation::new(
+            OperationId(3),
+            "filesystem.write",
+            serde_json::json!({}),
+            "agent-a",
+            1_000,
+        )
+        .unwrap();
+        for next in [
+            OperationState::Validating,
+            OperationState::Authorized,
+            OperationState::Executing,
+            OperationState::Verifying,
+            OperationState::Verified,
+        ] {
+            operation.transition(next, 1_001).unwrap();
+        }
+        {
+            let audit = AuditLog::open_persistent(&path).unwrap();
+            audit.save_operation(&operation).unwrap();
+            // In-memory logs accept and drop: nowhere durable to put them.
+            AuditLog::new().save_operation(&operation).unwrap();
+            assert!(AuditLog::new().load_operations().unwrap().is_empty());
+        }
+        {
+            let audit = AuditLog::open_persistent(&path).unwrap();
+            let operations = audit.load_operations().unwrap();
+            assert_eq!(operations.len(), 1);
+            assert_eq!(operations[0].id, 3);
+            assert_eq!(operations[0].history.len(), 6);
+        }
         std::fs::remove_file(&path).unwrap();
     }
 

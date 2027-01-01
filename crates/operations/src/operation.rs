@@ -51,7 +51,7 @@ impl OperationId {
 }
 
 /// One recorded state change, with the time it took effect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Transition {
     pub to: OperationState,
     pub at: u64,

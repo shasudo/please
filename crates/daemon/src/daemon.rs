@@ -289,6 +289,7 @@ impl Daemon {
         match decision {
             Decision::Deny { missing } => {
                 operation.transition(OperationState::Rejected, now_secs)?;
+                audit.save_operation(&operation)?;
                 let scopes: Vec<&str> = missing.iter().map(|s| s.as_str()).collect();
                 audit.record(
                     actor,
@@ -300,6 +301,7 @@ impl Daemon {
             }
             Decision::NeedsApproval => {
                 operation.transition(OperationState::ApprovalPending, now_secs)?;
+                audit.save_operation(&operation)?;
                 audit.record(actor, name, "needs_approval", "explicit approval required")?;
                 Err(ExecError::NeedsApproval)
             }
@@ -344,6 +346,7 @@ impl Daemon {
             Ok(meta) => {
                 operation.transition(OperationState::Verifying, now_secs)?;
                 operation.transition(OperationState::Verified, now_secs)?;
+                audit.save_operation(&operation)?;
                 audit.record(
                     actor,
                     NAME,
@@ -354,6 +357,7 @@ impl Daemon {
             }
             Err(e) => {
                 operation.transition(OperationState::Failed, now_secs)?;
+                audit.save_operation(&operation)?;
                 audit.record(actor, NAME, "failed", &e.to_string())?;
                 Err(ExecError::Fs(e))
             }
@@ -395,6 +399,7 @@ impl Daemon {
         let verification = self.verify(&checks, VERIFY_TIMEOUT_MS);
         if verification.status != VerificationStatus::Verified {
             operation.transition(OperationState::Failed, now_secs)?;
+            audit.save_operation(&operation)?;
             audit.record(
                 actor,
                 NAME,
@@ -406,6 +411,7 @@ impl Daemon {
             });
         }
         operation.transition(OperationState::Verified, now_secs)?;
+        audit.save_operation(&operation)?;
         audit.record(
             actor,
             NAME,
@@ -447,6 +453,7 @@ impl Daemon {
         operation.transition(OperationState::Executing, now_secs)?;
         let Some(info) = please_process::inspect_process(pid) else {
             operation.transition(OperationState::Failed, now_secs)?;
+            audit.save_operation(&operation)?;
             audit.record(actor, NAME, "failed", &format!("no such pid: {pid}"))?;
             return Err(ExecError::NotFound {
                 what: format!("process {pid}"),
@@ -459,6 +466,7 @@ impl Daemon {
         let verification = self.verify(&checks, VERIFY_TIMEOUT_MS);
         if verification.status != VerificationStatus::Verified {
             operation.transition(OperationState::Failed, now_secs)?;
+            audit.save_operation(&operation)?;
             audit.record(
                 actor,
                 NAME,
@@ -470,6 +478,7 @@ impl Daemon {
             });
         }
         operation.transition(OperationState::Verified, now_secs)?;
+        audit.save_operation(&operation)?;
         audit.record(
             actor,
             NAME,
@@ -517,6 +526,7 @@ impl Daemon {
             Ok(content) => content,
             Err(e) => {
                 operation.transition(OperationState::Failed, now_secs)?;
+                audit.save_operation(&operation)?;
                 audit.record(actor, NAME, "failed", &e.to_string())?;
                 return Err(ExecError::Fs(e));
             }
@@ -532,6 +542,7 @@ impl Daemon {
         let verification = self.verify(&checks, VERIFY_TIMEOUT_MS);
         if verification.status != VerificationStatus::Verified {
             operation.transition(OperationState::Failed, now_secs)?;
+            audit.save_operation(&operation)?;
             audit.record(
                 actor,
                 NAME,
@@ -543,6 +554,7 @@ impl Daemon {
             });
         }
         operation.transition(OperationState::Verified, now_secs)?;
+        audit.save_operation(&operation)?;
         audit.record(
             actor,
             NAME,
@@ -595,6 +607,7 @@ impl Daemon {
             Ok(_) => {}
             Err(e) => {
                 operation.transition(OperationState::Failed, now_secs)?;
+                audit.save_operation(&operation)?;
                 audit.record(actor, NAME, "failed", &e.to_string())?;
                 return Err(ExecError::Fs(e));
             }
@@ -609,6 +622,7 @@ impl Daemon {
         let verification = self.verify(&checks, VERIFY_TIMEOUT_MS);
         if verification.status != VerificationStatus::Verified {
             operation.transition(OperationState::Failed, now_secs)?;
+            audit.save_operation(&operation)?;
             audit.record(
                 actor,
                 NAME,
@@ -620,6 +634,7 @@ impl Daemon {
             });
         }
         operation.transition(OperationState::Verified, now_secs)?;
+        audit.save_operation(&operation)?;
         audit.record(
             actor,
             NAME,
@@ -667,6 +682,7 @@ impl Daemon {
             Ok(_) => {}
             Err(e) => {
                 operation.transition(OperationState::Failed, now_secs)?;
+                audit.save_operation(&operation)?;
                 audit.record(actor, NAME, "failed", &e.to_string())?;
                 return Err(ExecError::Terminate(e));
             }
@@ -687,6 +703,7 @@ impl Daemon {
         };
         if verification.status != VerificationStatus::Verified {
             operation.transition(OperationState::Failed, now_secs)?;
+            audit.save_operation(&operation)?;
             audit.record(
                 actor,
                 NAME,
@@ -698,6 +715,7 @@ impl Daemon {
             });
         }
         operation.transition(OperationState::Verified, now_secs)?;
+        audit.save_operation(&operation)?;
         audit.record(
             actor,
             NAME,
@@ -855,6 +873,44 @@ mod tests {
         assert_eq!(report.pid, pid);
         assert_eq!(report.verification.status, VerificationStatus::Verified);
         let _ = child.wait();
+    }
+
+    #[test]
+    fn terminal_operations_persist_across_reopen() {
+        use please_core::VerificationStatus;
+        use please_operations::OperationState;
+        let db = std::env::temp_dir().join(format!("please-ops-{}", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let file = std::env::temp_dir().join(format!("please-opswrite-{}", std::process::id()));
+        {
+            let daemon = Daemon::new();
+            let mut audit = AuditLog::open_persistent(&db).unwrap();
+            let policy = AccessPolicy::new(vec![PermissionScope::FilesystemWrite]);
+            let report = daemon
+                .write_file(
+                    &policy,
+                    &write_approvals(1_000),
+                    &mut audit,
+                    "agent-a",
+                    &file,
+                    "persist me",
+                    DEFAULT_WRITE_LIMIT_BYTES,
+                    1_000,
+                )
+                .unwrap();
+            assert_eq!(report.verification.status, VerificationStatus::Verified);
+        }
+        {
+            let audit = AuditLog::open_persistent(&db).unwrap();
+            let operations = audit.load_operations().unwrap();
+            assert_eq!(operations.len(), 1);
+            assert_eq!(operations[0].capability, "filesystem.write");
+            assert_eq!(operations[0].state, "verified");
+            assert_eq!(operations[0].state_enum(), Some(OperationState::Verified));
+            assert_eq!(operations[0].actor, "agent-a");
+        }
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_file(&db).unwrap();
     }
 
     #[test]

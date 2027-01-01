@@ -48,6 +48,11 @@ enum Command {
         #[command(subcommand)]
         action: ProcessAction,
     },
+    /// Stored operation history. Needs --audit-db: the file that holds them.
+    Operations {
+        #[command(subcommand)]
+        action: OperationAction,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -73,6 +78,12 @@ enum ProcessAction {
         #[arg(long)]
         approve: bool,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum OperationAction {
+    /// List stored operations, oldest first.
+    List,
 }
 
 #[derive(Subcommand, Debug)]
@@ -246,6 +257,21 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 report.pid, report.verification.status
             );
         }
+        Command::Operations {
+            action: OperationAction::List,
+        } => {
+            if cli.audit_db.is_none() {
+                anyhow::bail!("operations list needs --audit-db <path>: that file holds them");
+            }
+            let operations = audit.load_operations()?;
+            println!("{:>6}  {:<20} {:<8} ACTOR", "ID", "CAPABILITY", "STATE");
+            for operation in &operations {
+                println!(
+                    "{:>6}  {:<20} {:<8} {}",
+                    operation.id, operation.capability, operation.state, operation.actor
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -294,6 +320,17 @@ mod tests {
             } => assert_eq!(limit_bytes, DEFAULT_READ_LIMIT_BYTES),
             _ => panic!("wrong subcommand"),
         }
+    }
+
+    #[test]
+    fn parses_operations_list() {
+        let cli = Cli::try_parse_from(["please", "operations", "list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Operations {
+                action: OperationAction::List
+            }
+        ));
     }
 
     #[test]

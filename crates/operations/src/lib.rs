@@ -6,6 +6,10 @@
 
 pub mod operation;
 pub mod state;
+pub mod store;
 
 pub use operation::{LifecycleError, Operation, OperationId, Transition};
 pub use state::OperationState;
+pub use store::{
+    ensure_schema, load_operations, save_operation, OperationStoreError, StoredOperation,
+};
