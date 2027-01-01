@@ -4,7 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "please-mcp"
+path = "src/main.rs"
+
 [dependencies]
+anyhow = "1"
 please-core = { path = "../core" }
+please-daemon = { path = "../daemon" }
+please-fs = { path = "../fs" }
+please-security = { path = "../security" }
+rmcp = { version = "3", features = ["server", "macros", "schemars", "transport-io"] }
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true

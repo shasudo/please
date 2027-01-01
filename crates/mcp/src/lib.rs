@@ -1,2 +1,204 @@
-//! PLEASE MCP server (primary agent interface).
-//! Exposes structured tools over the same operation contracts as CLI.
+//! PLEASE MCP server: the primary agent interface.
+//!
+//! The same daemon pipeline the CLI uses, exposed as MCP tools over stdio.
+//! Phase 1 grants inspection scopes only; per-client authorization arrives
+//! with the daemon's session model later.
+
+use std::sync::Arc;
+
+use please_core::OsInfo;
+use please_daemon::Daemon;
+use please_fs::DEFAULT_READ_LIMIT_BYTES;
+use please_security::approval::{now_unix_secs, ApprovalSet};
+use please_security::audit::AuditLog;
+use please_security::policy::AccessPolicy;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::ErrorData as McpError;
+use rmcp::{schemars, tool, tool_router};
+
+/// Parameters for `filesystem_inspect`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct InspectParams {
+    /// Filesystem path to inspect.
+    pub path: String,
+}
+
+/// Parameters for `filesystem_read`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ReadParams {
+    /// Filesystem path to read.
+    pub path: String,
+    /// Maximum bytes to read. Defaults to 1 MiB.
+    pub limit_bytes: Option<u64>,
+}
+
+/// MCP service fronting one [`Daemon`].
+#[derive(Clone)]
+pub struct PleaseMcp {
+    daemon: Arc<Daemon>,
+}
+
+impl PleaseMcp {
+    /// Serve a fresh daemon. The service grants inspection scopes only.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            daemon: Arc::new(Daemon::new()),
+        }
+    }
+
+    /// Inspection scopes this service grants: never mutation.
+    fn read_only_policy() -> AccessPolicy {
+        use please_core::registry::PermissionScope;
+        AccessPolicy::new(vec![
+            PermissionScope::SystemRead,
+            PermissionScope::FilesystemRead,
+        ])
+    }
+
+    /// Convert a pipeline failure into an MCP protocol error.
+    fn protocol_error(error: please_daemon::ExecError) -> McpError {
+        McpError::internal_error(error.to_string(), None)
+    }
+}
+
+impl Default for PleaseMcp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[tool_router(server_handler)]
+impl PleaseMcp {
+    /// Inspect OS platform, release, and architecture.
+    #[tool(description = "Inspect OS platform, release, and architecture.")]
+    fn system_info(&self) -> String {
+        let info = OsInfo::current();
+        serde_json::json!({
+            "platform": format!("{:?}", info.platform),
+            "release": info.release,
+            "arch": info.arch,
+            "supported": info.is_supported(),
+        })
+        .to_string()
+    }
+
+    /// Resolve a path and report its metadata.
+    #[tool(description = "Resolve a filesystem path and report its metadata.")]
+    fn filesystem_inspect(
+        &self,
+        Parameters(request): Parameters<InspectParams>,
+    ) -> Result<String, McpError> {
+        let mut audit = AuditLog::new();
+        let meta = self
+            .daemon
+            .inspect_file(
+                &Self::read_only_policy(),
+                &ApprovalSet::none(),
+                &mut audit,
+                "mcp",
+                std::path::Path::new(&request.path),
+                now_unix_secs(),
+            )
+            .map_err(Self::protocol_error)?;
+        Ok(serde_json::json!({
+            "path": meta.path.display().to_string(),
+            "is_dir": meta.is_dir,
+            "len": meta.len,
+        })
+        .to_string())
+    }
+
+    /// Read a UTF-8 file's contents, with a byte limit.
+    #[tool(description = "Read a UTF-8 file's contents, with a byte limit.")]
+    fn filesystem_read(
+        &self,
+        Parameters(request): Parameters<ReadParams>,
+    ) -> Result<String, McpError> {
+        let mut audit = AuditLog::new();
+        let report = self
+            .daemon
+            .read_file(
+                &Self::read_only_policy(),
+                &ApprovalSet::none(),
+                &mut audit,
+                "mcp",
+                std::path::Path::new(&request.path),
+                request.limit_bytes.unwrap_or(DEFAULT_READ_LIMIT_BYTES),
+                now_unix_secs(),
+            )
+            .map_err(Self::protocol_error)?;
+        Ok(serde_json::json!({
+            "path": report.path.display().to_string(),
+            "len": report.len,
+            "content": report.content,
+            "verification": format!("{:?}", report.verification.status),
+        })
+        .to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn service() -> PleaseMcp {
+        PleaseMcp::new()
+    }
+
+    #[test]
+    fn system_info_reports_supported_macos() {
+        let info: serde_json::Value = serde_json::from_str(&service().system_info()).unwrap();
+        assert_eq!(info["supported"], true);
+        assert_eq!(info["arch"], std::env::consts::ARCH);
+    }
+
+    #[test]
+    fn inspect_tool_round_trips() {
+        let dir = std::env::temp_dir().join(format!("please-mcp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let result = service()
+            .filesystem_inspect(Parameters(InspectParams {
+                path: dir.display().to_string(),
+            }))
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(value["is_dir"], true);
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_tool_round_trips() {
+        let file = std::env::temp_dir().join(format!("please-mcp-{}.txt", std::process::id()));
+        std::fs::write(&file, "via mcp").unwrap();
+        let result = service()
+            .filesystem_read(Parameters(ReadParams {
+                path: file.display().to_string(),
+                limit_bytes: None,
+            }))
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(value["content"], "via mcp");
+        assert_eq!(value["verification"], "Verified");
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn missing_file_is_a_protocol_error() {
+        let err = service()
+            .filesystem_read(Parameters(ReadParams {
+                path: format!("/tmp/please-mcp-missing-{}", std::process::id()),
+                limit_bytes: None,
+            }))
+            .unwrap_err();
+        assert!(err.to_string().contains("no such file"));
+    }
+
+    #[test]
+    fn read_only_policy_covers_inspection() {
+        use please_core::registry::PermissionScope;
+        let policy = PleaseMcp::read_only_policy();
+        assert!(policy.covers(&[PermissionScope::SystemRead]));
+        assert!(!policy.covers(&[PermissionScope::FilesystemWrite]));
+    }
+}
