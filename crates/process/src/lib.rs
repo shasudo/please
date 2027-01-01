@@ -7,11 +7,16 @@
 use please_verification::check::{Check, CheckOutcome};
 
 /// What one snapshot observed about one process.
+///
+/// `args` is the full command line: it distinguishes same-name processes
+/// (a workspace path in an editor's argv, a script behind an interpreter)
+/// where name and exe alone cannot.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ProcessInfo {
     pub pid: u32,
     pub name: String,
     pub exe: Option<String>,
+    pub args: Vec<String>,
     pub memory_bytes: u64,
 }
 
@@ -189,6 +194,11 @@ impl From<&sysinfo::Process> for ProcessInfo {
             pid: process.pid().as_u32(),
             name: process.name().to_string_lossy().into_owned(),
             exe: process.exe().map(|exe| exe.display().to_string()),
+            args: process
+                .cmd()
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect(),
             memory_bytes: process.memory(),
         }
     }

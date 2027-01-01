@@ -4,6 +4,7 @@
 //! Phase 1 grants inspection scopes only; per-client authorization arrives
 //! with the daemon's session model later.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use please_core::OsInfo;
@@ -95,6 +96,13 @@ pub struct ScrollParams {
     pub dy: i32,
     /// Lines right, defaults to 0.
     pub dx: Option<i32>,
+}
+
+/// Parameters for `application_open`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct OpenParams {
+    /// Folder to open in Visual Studio Code. Must exist.
+    pub path: String,
 }
 
 /// Parameters for `terminal_exec`.
@@ -660,6 +668,39 @@ impl PleaseMcp {
 
     /// List on-screen windows with owning apps and bounds. Window titles
     /// are metadata, so scopes alone decide: no approval needed.
+    /// Open a folder in Visual Studio Code and verify it. Medium risk:
+    /// needs a human approval, which MCP callers cannot mint. Reports
+    /// `open` when status and window title agree, `running` when the app
+    /// is up but the folder is unconfirmed.
+    #[tool(
+        description = "Open a folder in Visual Studio Code and verify it is open. Requires a human approval unless PLEASE_YOLO mode is on."
+    )]
+    fn application_open(
+        &self,
+        Parameters(request): Parameters<OpenParams>,
+    ) -> Result<String, McpError> {
+        let mut audit = AuditLog::new();
+        let report = self
+            .daemon
+            .open_workspace(
+                &Self::full_policy(),
+                &ApprovalSet::none(),
+                &mut audit,
+                "mcp",
+                Path::new(&request.path),
+                now_unix_secs(),
+            )
+            .map_err(Self::protocol_error)?;
+        Ok(serde_json::json!({
+            "path": report.path.display().to_string(),
+            "state": report.state,
+            "verification": format!("{:?}", report.verification.status),
+        })
+        .to_string())
+    }
+
+    /// List on-screen windows with owning apps and bounds. Window titles
+    /// are metadata, so scopes alone decide: no approval needed.
     #[tool(description = "List on-screen windows with owning apps and bounds.")]
     fn desktop_windows(&self) -> Result<String, McpError> {
         let mut audit = AuditLog::new();
@@ -883,6 +924,16 @@ mod tests {
             }))
             .unwrap_err();
         assert!(err.to_string().contains("unknown key"));
+    }
+
+    #[test]
+    fn application_open_requires_approval() {
+        let err = service()
+            .application_open(Parameters(OpenParams {
+                path: "/tmp".to_string(),
+            }))
+            .unwrap_err();
+        assert!(err.to_string().contains("approval"));
     }
 
     #[test]

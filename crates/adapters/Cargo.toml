@@ -6,4 +6,6 @@ license.workspace = true
 
 [dependencies]
 please-core = { path = "../core" }
+please-terminal = { path = "../terminal" }
 serde.workspace = true
+thiserror = "1"

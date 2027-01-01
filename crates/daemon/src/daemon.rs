@@ -183,6 +183,22 @@ pub struct WindowsReport {
     pub verification: VerificationReport,
 }
 
+/// What a verified `application.open-workspace` observed.
+///
+/// `state` is `open` only when two independent sources agree — the folder
+/// in `code --status` output and a matching window title. Anything weaker
+/// reports `running`: the application is up but the workspace is
+/// unconfirmed.
+#[derive(Debug, Clone)]
+pub struct OpenWorkspaceReport {
+    /// Requested folder.
+    pub path: std::path::PathBuf,
+    /// `open` or `running`.
+    pub state: String,
+    /// Agreement evidence.
+    pub verification: VerificationReport,
+}
+
 /// What a verified `desktop.control` click observed.
 #[derive(Debug, Clone)]
 pub struct ClickReport {
@@ -346,6 +362,12 @@ impl Daemon {
                 "Click, type, press keys, and scroll through the HID event stream.",
                 vec![PermissionScope::DesktopControl],
                 RiskLevel::High,
+            ),
+            (
+                "application.open-workspace",
+                "Open a folder in Visual Studio Code and verify it is open.",
+                vec![PermissionScope::ApplicationLaunch],
+                RiskLevel::Medium,
             ),
         ];
         let mut registry = CapabilityRegistry::new();
@@ -1580,6 +1602,146 @@ impl Daemon {
         })
     }
 
+    /// Run `application.open-workspace` end to end: detect the VS Code
+    /// adapter, open the folder, and poll for agreement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] for denied scopes, missing approvals, a missing
+    /// application or folder, a refused open, or a workspace that never
+    /// confirms (partial when the app runs regardless).
+    pub fn open_workspace(
+        &self,
+        policy: &AccessPolicy,
+        approvals: &ApprovalSet,
+        audit: &mut AuditLog,
+        actor: &str,
+        path: &std::path::Path,
+        now_secs: u64,
+    ) -> Result<OpenWorkspaceReport, ExecError> {
+        use please_adapters::vscode;
+        use please_adapters::Adapter as _;
+        const NAME: &str = "application.open-workspace";
+        let mut operation = self.track_allow(
+            NAME,
+            serde_json::json!({"action": "open", "path": path}),
+            policy,
+            approvals,
+            audit,
+            actor,
+            now_secs,
+        )?;
+        operation.transition(OperationState::Executing, now_secs)?;
+        let adapter = vscode::VsCodeAdapter;
+        let Some(app) = adapter.detect() else {
+            operation.transition(OperationState::Failed, now_secs)?;
+            audit.save_operation(&operation)?;
+            audit.record(actor, NAME, "failed", "Visual Studio Code is not installed")?;
+            return Err(ExecError::NotFound {
+                what: "Visual Studio Code".to_string(),
+            });
+        };
+        if !path.is_dir() {
+            operation.transition(OperationState::Failed, now_secs)?;
+            audit.save_operation(&operation)?;
+            audit.record(
+                actor,
+                NAME,
+                "failed",
+                &format!("workspace not found: {}", path.display()),
+            )?;
+            return Err(ExecError::NotFound {
+                what: path.display().to_string(),
+            });
+        }
+        if let Err(e) = vscode::open_workspace(&app, path) {
+            operation.transition(OperationState::Failed, now_secs)?;
+            audit.save_operation(&operation)?;
+            audit.record(actor, NAME, "failed", &e.to_string())?;
+            return Err(ExecError::Launch {
+                reason: e.to_string(),
+            });
+        }
+        operation.transition(OperationState::Verifying, now_secs)?;
+        let start = std::time::Instant::now();
+        let state = loop {
+            let running = !please_process::find_by_name(vscode::PROCESS_NAME).is_empty();
+            let titles = please_desktop::list_windows()
+                .map(|windows| {
+                    windows
+                        .iter()
+                        .filter(|w| w.app == vscode::PROCESS_NAME)
+                        .map(|w| w.title.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let state = vscode::query_workspace_state(&app, path, running, &titles);
+            if state == vscode::WorkspaceState::Open
+                || start.elapsed() >= std::time::Duration::from_millis(15_000)
+            {
+                break state;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1_000));
+        };
+        match state {
+            vscode::WorkspaceState::Open => {
+                let verification = Self::posted_verification(
+                    "workspace.open",
+                    format!(
+                        "folder {} agreed by status and window title",
+                        path.display()
+                    ),
+                );
+                operation.transition(OperationState::Verified, now_secs)?;
+                audit.save_operation(&operation)?;
+                audit.record(
+                    actor,
+                    NAME,
+                    "allow",
+                    &format!("opened {}, verified", path.display()),
+                )?;
+                Ok(OpenWorkspaceReport {
+                    path: path.to_path_buf(),
+                    state: "open".to_string(),
+                    verification,
+                })
+            }
+            vscode::WorkspaceState::Running => {
+                let verification = VerificationReport {
+                    status: VerificationStatus::PartiallyVerified,
+                    results: vec![CheckResult {
+                        name: "workspace.open".to_string(),
+                        passed: false,
+                        observed: "application runs, folder unconfirmed by both sources"
+                            .to_string(),
+                    }],
+                    elapsed_ms: 0,
+                };
+                operation.transition(OperationState::PartiallyCompleted, now_secs)?;
+                audit.save_operation(&operation)?;
+                audit.record(
+                    actor,
+                    NAME,
+                    "allow",
+                    &format!("opened {}, workspace unconfirmed", path.display()),
+                )?;
+                Ok(OpenWorkspaceReport {
+                    path: path.to_path_buf(),
+                    state: "running".to_string(),
+                    verification,
+                })
+            }
+            vscode::WorkspaceState::Absent => {
+                operation.transition(OperationState::Failed, now_secs)?;
+                audit.save_operation(&operation)?;
+                audit.record(actor, NAME, "failed", "application did not stay running")?;
+                Err(ExecError::Unverified {
+                    status: VerificationStatus::Failed,
+                })
+            }
+        }
+    }
+
     /// Whether this machine is a platform the daemon supports.
     #[must_use]
     pub fn platform_status(&self) -> VerificationStatus {
@@ -1610,7 +1772,7 @@ mod tests {
     #[test]
     fn ships_with_read_and_write_capabilities() {
         let daemon = Daemon::new();
-        assert_eq!(daemon.registry().len(), 12);
+        assert_eq!(daemon.registry().len(), 13);
         for name in [
             "system.info",
             "filesystem.inspect",
@@ -1624,9 +1786,74 @@ mod tests {
             "desktop.capture",
             "desktop.windows",
             "desktop.control",
+            "application.open-workspace",
         ] {
             assert!(daemon.registry().get(name).is_some(), "{name} missing");
         }
+    }
+
+    fn open_approvals(now: u64) -> ApprovalSet {
+        use please_security::approval::Approval;
+        ApprovalSet::new(vec![Approval::new("application.open-workspace", now, 300)])
+    }
+
+    #[test]
+    fn open_workspace_needs_approval_before_detection() {
+        // Approval gates before the adapter is even consulted, so no
+        // application is ever touched: deterministic on any machine.
+        let _env = lock_env();
+        let daemon = Daemon::new();
+        let mut audit = AuditLog::new();
+        let policy = AccessPolicy::new(vec![PermissionScope::ApplicationLaunch]);
+        let err = daemon
+            .open_workspace(
+                &policy,
+                &ApprovalSet::none(),
+                &mut audit,
+                "cli",
+                std::path::Path::new("/tmp"),
+                1_000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ExecError::NeedsApproval));
+    }
+
+    #[test]
+    fn open_workspace_denies_scopeless_agents() {
+        let _env = lock_env();
+        let daemon = Daemon::new();
+        let mut audit = AuditLog::new();
+        let policy = AccessPolicy::new(vec![PermissionScope::SystemRead]);
+        let err = daemon
+            .open_workspace(
+                &policy,
+                &open_approvals(1_000),
+                &mut audit,
+                "cli",
+                std::path::Path::new("/tmp"),
+                1_000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ExecError::Denied { .. }));
+    }
+
+    #[test]
+    fn open_workspace_rejects_missing_folders_without_launching() {
+        let _env = lock_env();
+        let daemon = Daemon::new();
+        let mut audit = AuditLog::new();
+        let policy = AccessPolicy::new(vec![PermissionScope::ApplicationLaunch]);
+        let err = daemon
+            .open_workspace(
+                &policy,
+                &open_approvals(1_000),
+                &mut audit,
+                "cli",
+                std::path::Path::new("/no-such-please-workspace"),
+                1_000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ExecError::NotFound { .. }));
     }
 
     fn control_policy() -> AccessPolicy {

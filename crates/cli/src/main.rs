@@ -124,6 +124,14 @@ enum AppAction {
         #[arg(long)]
         approve: bool,
     },
+    /// Open a folder in Visual Studio Code and verify it (needs --approve).
+    Open {
+        /// Folder to open. Must exist.
+        path: PathBuf,
+        /// I, the human running this, approve this medium-risk operation.
+        #[arg(long)]
+        approve: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -442,6 +450,14 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 now,
             )?;
             println!("launched {app}, pids: {:?}", report.pids);
+        }
+        Command::App {
+            action: AppAction::Open { path, approve },
+        } => {
+            let approvals = human_approval("application.open-workspace", approve, now);
+            let report =
+                daemon.open_workspace(&policy, &approvals, &mut audit, "cli", &path, now)?;
+            println!("opened {} ({})", report.path.display(), report.state);
         }
         Command::Setup { yolo, dry_run } => {
             let home = std::env::var("HOME")
@@ -859,6 +875,20 @@ mod tests {
             truncate("averylongapplicationname", 20),
             "averylongapplicati.."
         );
+    }
+
+    #[test]
+    fn parses_app_open() {
+        let cli = Cli::try_parse_from(["please", "app", "open", "/tmp", "--approve"]).unwrap();
+        match cli.command {
+            Command::App {
+                action: AppAction::Open { path, approve },
+            } => {
+                assert_eq!(path, PathBuf::from("/tmp"));
+                assert!(approve);
+            }
+            _ => panic!("wrong subcommand"),
+        }
     }
 
     #[test]
