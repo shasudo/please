@@ -44,10 +44,7 @@ impl OsInfo {
 
 /// macOS product version from the system plist (no process spawn, no deps).
 fn macos_release() -> Option<String> {
-    let plist = std::fs::read_to_string(
-        "/System/Library/CoreServices/SystemVersion.plist",
-    )
-    .ok()?;
+    let plist = std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist").ok()?;
     parse_product_version(&plist)
 }
 
@@ -78,10 +75,7 @@ mod tests {
     #[test]
     fn malformed_plist_yields_none() {
         assert_eq!(parse_product_version("not a plist"), None);
-        assert_eq!(
-            parse_product_version("<key>ProductVersion</key>"),
-            None
-        );
+        assert_eq!(parse_product_version("<key>ProductVersion</key>"), None);
     }
 
     #[test]
