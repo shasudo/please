@@ -13,6 +13,7 @@ please-core = { path = "../core" }
 please-fs = { path = "../fs" }
 please-process = { path = "../process" }
 please-terminal = { path = "../terminal" }
+please-desktop = { path = "../desktop" }
 please-operations = { path = "../operations" }
 please-security = { path = "../security" }
 please-verification = { path = "../verification" }

@@ -65,6 +65,9 @@ pub enum ExecError {
     /// The command outlived its timeout and was killed.
     #[error("command timed out and was killed")]
     TimedOut,
+    /// Desktop observation itself failed.
+    #[error(transparent)]
+    Desktop(#[from] please_desktop::DesktopError),
     /// Post-execution checks did not verify the outcome.
     #[error("unverified outcome: {status:?}")]
     Unverified { status: VerificationStatus },
@@ -152,6 +155,31 @@ pub struct ExecReport {
     /// Whether standard error exceeded the cap.
     pub stderr_truncated: bool,
     /// Exit reaping evidence.
+    pub verification: VerificationReport,
+}
+
+/// What a verified `desktop.capture` observed.
+///
+/// The bytes are re-validated as PNG after capture: verification means the
+/// image parses with nonzero dimensions, not just that a file appeared.
+#[derive(Debug, Clone)]
+pub struct ScreenshotReport {
+    /// Raw PNG bytes.
+    pub bytes: Vec<u8>,
+    /// Image width in pixels.
+    pub width: u32,
+    /// Image height in pixels.
+    pub height: u32,
+    /// PNG re-validation evidence.
+    pub verification: VerificationReport,
+}
+
+/// What a verified `desktop.windows` listing observed.
+#[derive(Debug, Clone)]
+pub struct WindowsReport {
+    /// Windows frontmost first, desktop elements excluded.
+    pub windows: Vec<please_desktop::WindowInfo>,
+    /// Listing evidence.
     pub verification: VerificationReport,
 }
 
@@ -250,6 +278,18 @@ impl Daemon {
                 "Execute a program with argv, timeout, and output caps (no shell).",
                 vec![PermissionScope::TerminalExec],
                 RiskLevel::High,
+            ),
+            (
+                "desktop.capture",
+                "Screenshot the main display as validated PNG bytes.",
+                vec![PermissionScope::DesktopCapture],
+                RiskLevel::Medium,
+            ),
+            (
+                "desktop.windows",
+                "List on-screen windows with owning apps and bounds.",
+                vec![PermissionScope::DesktopCapture],
+                RiskLevel::Low,
             ),
         ];
         let mut registry = CapabilityRegistry::new();
@@ -1106,6 +1146,140 @@ impl Daemon {
         })
     }
 
+    /// Run `desktop.capture` end to end: authorize, screenshot, verify, audit.
+    ///
+    /// Screenshots can expose secrets, so this is Medium risk: scopes alone
+    /// never suffice. Verification re-validates the captured bytes as PNG
+    /// with nonzero dimensions. Audit records dimensions and length, never
+    /// the pixels.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] for denied scopes, missing approvals, or a
+    /// failed capture.
+    pub fn capture_desktop(
+        &self,
+        policy: &AccessPolicy,
+        approvals: &ApprovalSet,
+        audit: &mut AuditLog,
+        actor: &str,
+        now_secs: u64,
+    ) -> Result<ScreenshotReport, ExecError> {
+        const NAME: &str = "desktop.capture";
+        let mut operation = self.track_allow(
+            NAME,
+            serde_json::json!({}),
+            policy,
+            approvals,
+            audit,
+            actor,
+            now_secs,
+        )?;
+        operation.transition(OperationState::Executing, now_secs)?;
+        let shot = match please_desktop::screenshot() {
+            Ok(shot) => shot,
+            Err(e) => {
+                operation.transition(OperationState::Failed, now_secs)?;
+                audit.save_operation(&operation)?;
+                audit.record(actor, NAME, "failed", &e.to_string())?;
+                return Err(ExecError::Desktop(e));
+            }
+        };
+        operation.transition(OperationState::Verifying, now_secs)?;
+        let (width, height) = match please_desktop::validate_png(&shot.bytes) {
+            Ok(size) => size,
+            Err(e) => {
+                operation.transition(OperationState::Failed, now_secs)?;
+                audit.save_operation(&operation)?;
+                audit.record(actor, NAME, "failed", &e.to_string())?;
+                return Err(ExecError::Desktop(e));
+            }
+        };
+        let verification = VerificationReport {
+            status: VerificationStatus::Verified,
+            results: vec![CheckResult {
+                name: "screenshot.png_valid".to_string(),
+                passed: true,
+                observed: format!("{width}x{height} PNG, {} bytes", shot.bytes.len()),
+            }],
+            elapsed_ms: 0,
+        };
+        operation.transition(OperationState::Verified, now_secs)?;
+        audit.save_operation(&operation)?;
+        audit.record(
+            actor,
+            NAME,
+            "allow",
+            &format!("captured {width}x{height}, verified"),
+        )?;
+        Ok(ScreenshotReport {
+            bytes: shot.bytes,
+            width,
+            height,
+            verification,
+        })
+    }
+
+    /// Run `desktop.windows` end to end: authorize, list, verify, audit.
+    ///
+    /// Window titles are metadata, like filenames: Low risk, so scopes alone
+    /// decide. Verification records the listing the window server returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] for denied scopes or a failed listing.
+    pub fn list_windows(
+        &self,
+        policy: &AccessPolicy,
+        approvals: &ApprovalSet,
+        audit: &mut AuditLog,
+        actor: &str,
+        now_secs: u64,
+    ) -> Result<WindowsReport, ExecError> {
+        const NAME: &str = "desktop.windows";
+        let mut operation = self.track_allow(
+            NAME,
+            serde_json::json!({}),
+            policy,
+            approvals,
+            audit,
+            actor,
+            now_secs,
+        )?;
+        operation.transition(OperationState::Executing, now_secs)?;
+        let windows = match please_desktop::list_windows() {
+            Ok(windows) => windows,
+            Err(e) => {
+                operation.transition(OperationState::Failed, now_secs)?;
+                audit.save_operation(&operation)?;
+                audit.record(actor, NAME, "failed", &e.to_string())?;
+                return Err(ExecError::Desktop(e));
+            }
+        };
+        operation.transition(OperationState::Verifying, now_secs)?;
+        let verification = VerificationReport {
+            status: VerificationStatus::Verified,
+            results: vec![CheckResult {
+                name: "windows.listed".to_string(),
+                passed: true,
+                observed: format!("{} windows listed", windows.len()),
+            }],
+            elapsed_ms: 0,
+        };
+        operation.transition(OperationState::Verified, now_secs)?;
+        audit.save_operation(&operation)?;
+        audit.record(
+            actor,
+            NAME,
+            "allow",
+            &format!("listed {} windows, verified", windows.len()),
+        )?;
+        Ok(WindowsReport {
+            windows,
+            verification,
+        })
+    }
+
     /// Whether this machine is a platform the daemon supports.
     #[must_use]
     pub fn platform_status(&self) -> VerificationStatus {
@@ -1136,7 +1310,7 @@ mod tests {
     #[test]
     fn ships_with_read_and_write_capabilities() {
         let daemon = Daemon::new();
-        assert_eq!(daemon.registry().len(), 9);
+        assert_eq!(daemon.registry().len(), 11);
         for name in [
             "system.info",
             "filesystem.inspect",
@@ -1147,9 +1321,89 @@ mod tests {
             "filesystem.create-dir",
             "application.launch",
             "terminal.exec",
+            "desktop.capture",
+            "desktop.windows",
         ] {
             assert!(daemon.registry().get(name).is_some(), "{name} missing");
         }
+    }
+
+    fn desktop_policy() -> AccessPolicy {
+        AccessPolicy::new(vec![PermissionScope::DesktopCapture])
+    }
+
+    fn screenshot_approvals(now: u64) -> ApprovalSet {
+        use please_security::approval::Approval;
+        ApprovalSet::new(vec![Approval::new("desktop.capture", now, 300)])
+    }
+
+    #[test]
+    fn screenshot_needs_approval_before_capture() {
+        // Approval gates before any pixel is touched, so this runs
+        // headless: no display is ever needed to prove the gate.
+        let _env = lock_env();
+        let daemon = Daemon::new();
+        let mut audit = AuditLog::new();
+        let err = daemon
+            .capture_desktop(
+                &desktop_policy(),
+                &ApprovalSet::none(),
+                &mut audit,
+                "cli",
+                1_000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ExecError::NeedsApproval));
+    }
+
+    #[test]
+    fn screenshot_denies_scopeless_agents_before_approval() {
+        let _env = lock_env();
+        let daemon = Daemon::new();
+        let mut audit = AuditLog::new();
+        let policy = AccessPolicy::new(vec![PermissionScope::SystemRead]);
+        let err = daemon
+            .capture_desktop(
+                &policy,
+                &screenshot_approvals(1_000),
+                &mut audit,
+                "cli",
+                1_000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ExecError::Denied { .. }));
+    }
+
+    #[test]
+    fn windows_list_runs_free_with_scopes() {
+        // Needs a GUI session (the window server must answer).
+        use please_core::VerificationStatus;
+        let _env = lock_env();
+        let daemon = Daemon::new();
+        let mut audit = AuditLog::new();
+        let report = daemon
+            .list_windows(
+                &desktop_policy(),
+                &ApprovalSet::none(),
+                &mut audit,
+                "cli",
+                1_000,
+            )
+            .unwrap();
+        assert!(!report.windows.is_empty());
+        assert_eq!(report.verification.status, VerificationStatus::Verified);
+    }
+
+    #[test]
+    fn windows_deny_scopeless_agents() {
+        let _env = lock_env();
+        let daemon = Daemon::new();
+        let mut audit = AuditLog::new();
+        let policy = AccessPolicy::new(vec![PermissionScope::SystemRead]);
+        let err = daemon
+            .list_windows(&policy, &ApprovalSet::none(), &mut audit, "cli", 1_000)
+            .unwrap_err();
+        assert!(matches!(err, ExecError::Denied { .. }));
     }
 
     fn exec_approvals(now: u64) -> ApprovalSet {

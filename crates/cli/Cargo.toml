@@ -18,3 +18,4 @@ please-fs = { path = "../fs" }
 please-process = { path = "../process" }
 please-security = { path = "../security" }
 please-terminal = { path = "../terminal" }
+please-desktop = { path = "../desktop" }

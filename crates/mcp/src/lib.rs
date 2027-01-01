@@ -57,6 +57,10 @@ pub struct WriteParams {
     pub limit_bytes: Option<u64>,
 }
 
+/// Parameters for `desktop_screenshot`. None: the main display is captured.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ScreenshotParams {}
+
 /// Parameters for `terminal_exec`.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct ExecParams {
@@ -125,6 +129,7 @@ impl PleaseMcp {
             PermissionScope::ProcessManage,
             PermissionScope::ApplicationLaunch,
             PermissionScope::TerminalExec,
+            PermissionScope::DesktopCapture,
         ])
     }
 
@@ -448,6 +453,69 @@ impl PleaseMcp {
         })
         .to_string())
     }
+
+    /// Screenshot the main display as base64 PNG. Screenshots can expose
+    /// secrets, so this needs a human approval, which MCP callers cannot
+    /// mint: without one the tool reports approval is required.
+    #[tool(
+        description = "Screenshot the main display as base64 PNG with dimensions. Requires a human approval unless PLEASE_YOLO mode is on."
+    )]
+    fn desktop_screenshot(
+        &self,
+        Parameters(_request): Parameters<ScreenshotParams>,
+    ) -> Result<String, McpError> {
+        use base64::Engine as _;
+        let mut audit = AuditLog::new();
+        let report = self
+            .daemon
+            .capture_desktop(
+                &Self::full_policy(),
+                &ApprovalSet::none(),
+                &mut audit,
+                "mcp",
+                now_unix_secs(),
+            )
+            .map_err(Self::protocol_error)?;
+        Ok(serde_json::json!({
+            "width": report.width,
+            "height": report.height,
+            "len": report.bytes.len(),
+            "png_base64": base64::engine::general_purpose::STANDARD.encode(&report.bytes),
+            "verification": format!("{:?}", report.verification.status),
+        })
+        .to_string())
+    }
+
+    /// List on-screen windows with owning apps and bounds. Window titles
+    /// are metadata, so scopes alone decide: no approval needed.
+    #[tool(description = "List on-screen windows with owning apps and bounds.")]
+    fn desktop_windows(&self) -> Result<String, McpError> {
+        let mut audit = AuditLog::new();
+        let report = self
+            .daemon
+            .list_windows(
+                &Self::full_policy(),
+                &ApprovalSet::none(),
+                &mut audit,
+                "mcp",
+                now_unix_secs(),
+            )
+            .map_err(Self::protocol_error)?;
+        Ok(serde_json::json!({
+            "windows": report.windows.iter().map(|w| serde_json::json!({
+                "id": w.id,
+                "app": w.app,
+                "title": w.title,
+                "x": w.x,
+                "y": w.y,
+                "width": w.width,
+                "height": w.height,
+                "on_screen": w.on_screen,
+            })).collect::<Vec<_>>(),
+            "verification": format!("{:?}", report.verification.status),
+        })
+        .to_string())
+    }
 }
 
 #[cfg(test)]
@@ -585,6 +653,23 @@ mod tests {
             }))
             .unwrap_err();
         assert!(err.to_string().contains("KEY=VALUE"));
+    }
+
+    #[test]
+    fn screenshot_tool_requires_approval() {
+        let err = service()
+            .desktop_screenshot(Parameters(ScreenshotParams {}))
+            .unwrap_err();
+        assert!(err.to_string().contains("approval"));
+    }
+
+    #[test]
+    fn windows_tool_lists_without_approval() {
+        // Needs a GUI session (the window server must answer).
+        let value: serde_json::Value =
+            serde_json::from_str(&service().desktop_windows().unwrap()).unwrap();
+        assert!(!value["windows"].as_array().unwrap().is_empty());
+        assert_eq!(value["verification"], "Verified");
     }
 
     #[test]

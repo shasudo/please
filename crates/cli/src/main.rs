@@ -60,6 +60,11 @@ enum Command {
         #[command(subcommand)]
         action: TerminalAction,
     },
+    /// Desktop observation (macOS window server).
+    Desktop {
+        #[command(subcommand)]
+        action: DesktopAction,
+    },
     /// Stored operation history. Needs --audit-db: the file that holds them.
     Operations {
         #[command(subcommand)]
@@ -147,6 +152,22 @@ enum TerminalAction {
 }
 
 #[derive(Subcommand, Debug)]
+enum DesktopAction {
+    /// Screenshot the main display to a PNG file (needs --approve).
+    Screenshot {
+        /// Where to write the PNG. Defaults to a temp file.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// I, the human running this, approve this medium-risk operation.
+        /// Screenshots can expose secrets.
+        #[arg(long)]
+        approve: bool,
+    },
+    /// List on-screen windows with owning apps and bounds.
+    Windows,
+}
+
+#[derive(Subcommand, Debug)]
 enum OperationAction {
     /// List stored operations, oldest first.
     List,
@@ -197,6 +218,20 @@ fn main() {
     }
 }
 
+/// Shorten a label to `width` characters for table output.
+fn truncate(text: &str, width: usize) -> String {
+    if text.chars().count() > width {
+        format!(
+            "{}..",
+            text.chars()
+                .take(width.saturating_sub(2))
+                .collect::<String>()
+        )
+    } else {
+        text.to_string()
+    }
+}
+
 /// Print the process table. A closed pipe (e.g. `| head`) ends output quietly
 /// instead of panicking: a truncated listing is still a successful listing.
 fn write_process_table(processes: &[please_process::ProcessInfo]) {
@@ -232,6 +267,7 @@ fn full_policy() -> AccessPolicy {
         PermissionScope::ProcessManage,
         PermissionScope::ApplicationLaunch,
         PermissionScope::TerminalExec,
+        PermissionScope::DesktopCapture,
     ])
 }
 
@@ -458,6 +494,45 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 eprintln!("stderr:\n{}", report.stderr);
             }
         }
+        Command::Desktop {
+            action: DesktopAction::Screenshot { out, approve },
+        } => {
+            let approvals = human_approval("desktop.capture", approve, now);
+            let report = daemon.capture_desktop(&policy, &approvals, &mut audit, "cli", now)?;
+            let path = out.unwrap_or_else(|| {
+                std::env::temp_dir().join(format!("please-screenshot-{now}.png"))
+            });
+            std::fs::write(&path, &report.bytes)?;
+            println!(
+                "captured {}x{} PNG ({} bytes) to {}",
+                report.width,
+                report.height,
+                report.bytes.len(),
+                path.display()
+            );
+        }
+        Command::Desktop {
+            action: DesktopAction::Windows,
+        } => {
+            let report = daemon.list_windows(&policy, &none, &mut audit, "cli", now)?;
+            println!("{:>8}  {:<20} {:<40} BOUNDS", "ID", "APP", "TITLE");
+            for window in &report.windows {
+                let mut title = window.title.replace('\n', " ");
+                if title.chars().count() > 38 {
+                    title = format!("{}..", title.chars().take(36).collect::<String>());
+                }
+                println!(
+                    "{:>8}  {:<20} {:<40} {}x{} @ {},{}",
+                    window.id,
+                    truncate(&window.app, 20),
+                    title,
+                    window.width as i64,
+                    window.height as i64,
+                    window.x as i64,
+                    window.y as i64
+                );
+            }
+        }
         Command::Operations {
             action: OperationAction::List,
         } => {
@@ -597,6 +672,44 @@ mod tests {
     }
 
     #[test]
+    fn parses_desktop_commands() {
+        let cli = Cli::try_parse_from([
+            "please",
+            "desktop",
+            "screenshot",
+            "--out",
+            "/tmp/s.png",
+            "--approve",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Desktop {
+                action: DesktopAction::Screenshot { out, approve },
+            } => {
+                assert_eq!(out, Some(PathBuf::from("/tmp/s.png")));
+                assert!(approve);
+            }
+            _ => panic!("wrong subcommand"),
+        }
+        let cli = Cli::try_parse_from(["please", "desktop", "windows"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Desktop {
+                action: DesktopAction::Windows
+            }
+        ));
+    }
+
+    #[test]
+    fn truncate_shortens_labels() {
+        assert_eq!(truncate("Code", 20), "Code");
+        assert_eq!(
+            truncate("averylongapplicationname", 20),
+            "averylongapplicati.."
+        );
+    }
+
+    #[test]
     fn parses_mkdir_and_app_launch() {
         let cli = Cli::try_parse_from(["please", "fs", "mkdir", "/tmp/x", "--approve"]).unwrap();
         assert!(matches!(
@@ -701,6 +814,7 @@ mod tests {
         assert!(policy.covers(&[PermissionScope::ProcessManage]));
         assert!(policy.covers(&[PermissionScope::ApplicationLaunch]));
         assert!(policy.covers(&[PermissionScope::TerminalExec]));
+        assert!(policy.covers(&[PermissionScope::DesktopCapture]));
         assert!(!policy.covers(&[PermissionScope::SecurityManage]));
     }
 

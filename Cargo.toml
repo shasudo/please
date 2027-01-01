@@ -12,6 +12,7 @@ members = [
   "crates/fs",
   "crates/process",
   "crates/terminal",
+  "crates/desktop",
 ]
 
 [workspace.package]
