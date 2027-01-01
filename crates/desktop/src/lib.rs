@@ -40,6 +40,43 @@ pub struct WindowInfo {
     pub on_screen: bool,
 }
 
+/// Which mouse button a click presses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+}
+
+/// Modifier keys held during a key press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Modifier {
+    Cmd,
+    Shift,
+    Alt,
+    Ctrl,
+}
+
+/// One pressable key: a printable character, or a named non-printable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamedKey {
+    Char(char),
+    Enter,
+    Tab,
+    Space,
+    Delete,
+    ForwardDelete,
+    Escape,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Function(u8),
+}
+
 /// Ways desktop observation fails.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DesktopError {
@@ -59,6 +96,19 @@ pub enum DesktopError {
     /// The window server could not be queried.
     #[error("window listing failed: {reason}")]
     WindowsFailed { reason: String },
+    /// The process is not trusted for accessibility control. Grant it under
+    /// System Settings > Privacy & Security > Accessibility, then retry.
+    #[error(
+        "not trusted for accessibility control (enable under Privacy & Security > Accessibility)"
+    )]
+    NotTrusted,
+    /// A control event could not be built or posted.
+    #[error("control failed: {reason}")]
+    ControlFailed { reason: String },
+    /// No such key name. Single characters type literally; anything else
+    /// must be a documented name (`enter`, `escape`, `f5`, ...).
+    #[error("unknown key: {name}")]
+    UnknownKey { name: String },
 }
 
 /// Check PNG magic plus a 13-byte IHDR chunk, returning its dimensions.
@@ -152,6 +202,118 @@ pub fn list_windows() -> Result<Vec<WindowInfo>, DesktopError> {
     Err(DesktopError::Unsupported)
 }
 
+/// Parse a key name: one character types literally, otherwise a documented
+/// name, case-insensitive (`enter`, `escape`, `tab`, `space`, `delete`,
+/// `fwddelete`, arrows, `home`, `end`, `pageup`, `pagedown`, `f1`-`f12`).
+pub fn parse_key(name: &str) -> Result<NamedKey, DesktopError> {
+    let mut chars = name.chars();
+    if let (Some(first), None) = (chars.next(), chars.next()) {
+        return Ok(NamedKey::Char(first));
+    }
+    match name.to_lowercase().as_str() {
+        "enter" | "return" => Ok(NamedKey::Enter),
+        "tab" => Ok(NamedKey::Tab),
+        "space" => Ok(NamedKey::Space),
+        "delete" | "backspace" => Ok(NamedKey::Delete),
+        "fwddelete" | "forwarddelete" => Ok(NamedKey::ForwardDelete),
+        "escape" | "esc" => Ok(NamedKey::Escape),
+        "up" => Ok(NamedKey::Up),
+        "down" => Ok(NamedKey::Down),
+        "left" => Ok(NamedKey::Left),
+        "right" => Ok(NamedKey::Right),
+        "home" => Ok(NamedKey::Home),
+        "end" => Ok(NamedKey::End),
+        "pageup" => Ok(NamedKey::PageUp),
+        "pagedown" => Ok(NamedKey::PageDown),
+        _ => {
+            let lower = name.to_lowercase();
+            if let Some(number) = lower.strip_prefix('f') {
+                if let Ok(n @ 1..=12) = number.parse::<u8>() {
+                    return Ok(NamedKey::Function(n));
+                }
+            }
+            Err(DesktopError::UnknownKey {
+                name: name.to_string(),
+            })
+        }
+    }
+}
+
+/// Read the cursor position in display points.
+#[cfg(target_os = "macos")]
+pub fn mouse_position() -> Result<(f64, f64), DesktopError> {
+    macos::mouse_position()
+}
+
+/// No cursor off macOS yet.
+#[cfg(not(target_os = "macos"))]
+pub fn mouse_position() -> Result<(f64, f64), DesktopError> {
+    Err(DesktopError::Unsupported)
+}
+
+/// Move to (`x`, `y`) and click, returning the measured cursor position
+/// afterwards so the caller can verify the pointer actually arrived.
+#[cfg(target_os = "macos")]
+pub fn mouse_click(x: f64, y: f64, button: MouseButton) -> Result<(f64, f64), DesktopError> {
+    macos::mouse_click(x, y, button)
+}
+
+/// No clicking off macOS yet.
+#[cfg(not(target_os = "macos"))]
+pub fn mouse_click(_x: f64, _y: f64, _button: MouseButton) -> Result<(f64, f64), DesktopError> {
+    Err(DesktopError::Unsupported)
+}
+
+/// Type text into the focused application as Unicode, without a shell.
+#[cfg(target_os = "macos")]
+pub fn type_text(text: &str) -> Result<(), DesktopError> {
+    macos::type_text(text)
+}
+
+/// No typing off macOS yet.
+#[cfg(not(target_os = "macos"))]
+pub fn type_text(_text: &str) -> Result<(), DesktopError> {
+    Err(DesktopError::Unsupported)
+}
+
+/// Press one key with modifiers held (empty for none).
+#[cfg(target_os = "macos")]
+pub fn press_key(key: NamedKey, modifiers: &[Modifier]) -> Result<(), DesktopError> {
+    macos::press_key(key, modifiers)
+}
+
+/// No keys off macOS yet.
+#[cfg(not(target_os = "macos"))]
+pub fn press_key(_key: NamedKey, _modifiers: &[Modifier]) -> Result<(), DesktopError> {
+    Err(DesktopError::Unsupported)
+}
+
+/// Scroll (`dx` right, `dy` down) in lines at the cursor.
+#[cfg(target_os = "macos")]
+pub fn scroll(dx: i32, dy: i32) -> Result<(), DesktopError> {
+    macos::scroll(dx, dy)
+}
+
+/// No scrolling off macOS yet.
+#[cfg(not(target_os = "macos"))]
+pub fn scroll(_dx: i32, _dy: i32) -> Result<(), DesktopError> {
+    Err(DesktopError::Unsupported)
+}
+
+/// Parse a modifier name, case-insensitive (`cmd`, `shift`, `alt`/`option`,
+/// `ctrl`/`control`).
+pub fn parse_modifier(name: &str) -> Result<Modifier, DesktopError> {
+    match name.to_lowercase().as_str() {
+        "cmd" | "command" => Ok(Modifier::Cmd),
+        "shift" => Ok(Modifier::Shift),
+        "alt" | "option" => Ok(Modifier::Alt),
+        "ctrl" | "control" => Ok(Modifier::Ctrl),
+        _ => Err(DesktopError::UnknownKey {
+            name: name.to_string(),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,6 +357,34 @@ mod tests {
         let out = std::env::temp_dir().join(format!("please-test-{}.png", std::process::id()));
         let err = capture_to(Path::new("/bin/false"), &out).unwrap_err();
         assert!(matches!(err, DesktopError::CaptureFailed { .. }));
+    }
+
+    #[test]
+    fn key_names_parse() {
+        assert_eq!(parse_key("c"), Ok(NamedKey::Char('c')));
+        assert_eq!(parse_key("Enter"), Ok(NamedKey::Enter));
+        assert_eq!(parse_key("ESC"), Ok(NamedKey::Escape));
+        assert_eq!(parse_key("f5"), Ok(NamedKey::Function(5)));
+        assert_eq!(parse_key("F12"), Ok(NamedKey::Function(12)));
+        assert!(matches!(
+            parse_key("f13"),
+            Err(DesktopError::UnknownKey { .. })
+        ));
+        assert!(matches!(
+            parse_key("hyper"),
+            Err(DesktopError::UnknownKey { .. })
+        ));
+    }
+
+    #[test]
+    fn modifier_names_parse() {
+        assert_eq!(parse_modifier("cmd"), Ok(Modifier::Cmd));
+        assert_eq!(parse_modifier("Option"), Ok(Modifier::Alt));
+        assert_eq!(parse_modifier("CONTROL"), Ok(Modifier::Ctrl));
+        assert!(matches!(
+            parse_modifier("hyper"),
+            Err(DesktopError::UnknownKey { .. })
+        ));
     }
 }
 
@@ -285,5 +475,185 @@ mod macos {
             }
         }
         Ok(infos)
+    }
+
+    use super::{Modifier, MouseButton, NamedKey};
+    use core_graphics::event::{
+        CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, KeyCode,
+        ScrollEventUnit,
+    };
+    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+    use core_graphics::geometry::CGPoint;
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXIsProcessTrusted() -> u8;
+    }
+
+    /// Refuse before touching the event stream when macOS would silently
+    /// drop the events. A loud error with the Settings path beats a click
+    /// that never happened.
+    pub(super) fn ensure_trusted() -> Result<(), super::DesktopError> {
+        if unsafe { AXIsProcessTrusted() } == 0 {
+            return Err(super::DesktopError::NotTrusted);
+        }
+        Ok(())
+    }
+
+    fn event_source() -> Result<CGEventSource, super::DesktopError> {
+        CGEventSource::new(CGEventSourceStateID::HIDSystemState).map_err(|()| {
+            super::DesktopError::ControlFailed {
+                reason: "could not create event source".to_string(),
+            }
+        })
+    }
+
+    fn post(event: &CGEvent) {
+        event.post(CGEventTapLocation::HID);
+    }
+
+    pub(super) fn mouse_position() -> Result<(f64, f64), super::DesktopError> {
+        let probe =
+            CGEvent::new(event_source()?).map_err(|()| super::DesktopError::ControlFailed {
+                reason: "could not read cursor position".to_string(),
+            })?;
+        let at = probe.location();
+        Ok((at.x, at.y))
+    }
+
+    pub(super) fn mouse_click(
+        x: f64,
+        y: f64,
+        button: MouseButton,
+    ) -> Result<(f64, f64), super::DesktopError> {
+        ensure_trusted()?;
+        let at = CGPoint { x, y };
+        let press = |kind| {
+            CGEvent::new_mouse_event(
+                event_source()?,
+                kind,
+                at,
+                match button {
+                    MouseButton::Left => CGMouseButton::Left,
+                    MouseButton::Right => CGMouseButton::Right,
+                },
+            )
+            .map_err(|()| super::DesktopError::ControlFailed {
+                reason: "could not build mouse event".to_string(),
+            })
+        };
+        post(&press(CGEventType::MouseMoved)?);
+        let (down, up) = match button {
+            MouseButton::Left => (CGEventType::LeftMouseDown, CGEventType::LeftMouseUp),
+            MouseButton::Right => (CGEventType::RightMouseDown, CGEventType::RightMouseUp),
+        };
+        post(&press(down)?);
+        post(&press(up)?);
+        mouse_position()
+    }
+
+    pub(super) fn type_text(text: &str) -> Result<(), super::DesktopError> {
+        ensure_trusted()?;
+        for half in [true, false] {
+            let event = CGEvent::new_keyboard_event(event_source()?, 0, half).map_err(|()| {
+                super::DesktopError::ControlFailed {
+                    reason: "could not build key event".to_string(),
+                }
+            })?;
+            event.set_string(text);
+            post(&event);
+        }
+        Ok(())
+    }
+
+    fn modifier_flags(modifiers: &[Modifier]) -> CGEventFlags {
+        let mut flags = CGEventFlags::empty();
+        for modifier in modifiers {
+            flags |= match modifier {
+                Modifier::Cmd => CGEventFlags::CGEventFlagCommand,
+                Modifier::Shift => CGEventFlags::CGEventFlagShift,
+                Modifier::Alt => CGEventFlags::CGEventFlagAlternate,
+                Modifier::Ctrl => CGEventFlags::CGEventFlagControl,
+            };
+        }
+        flags
+    }
+
+    fn special_keycode(key: NamedKey) -> Option<u16> {
+        Some(match key {
+            NamedKey::Char(_) => return None,
+            NamedKey::Enter => KeyCode::RETURN,
+            NamedKey::Tab => KeyCode::TAB,
+            NamedKey::Space => KeyCode::SPACE,
+            NamedKey::Delete => KeyCode::DELETE,
+            NamedKey::ForwardDelete => KeyCode::FORWARD_DELETE,
+            NamedKey::Escape => KeyCode::ESCAPE,
+            NamedKey::Up => KeyCode::UP_ARROW,
+            NamedKey::Down => KeyCode::DOWN_ARROW,
+            NamedKey::Left => KeyCode::LEFT_ARROW,
+            NamedKey::Right => KeyCode::RIGHT_ARROW,
+            NamedKey::Home => KeyCode::HOME,
+            NamedKey::End => KeyCode::END,
+            NamedKey::PageUp => KeyCode::PAGE_UP,
+            NamedKey::PageDown => KeyCode::PAGE_DOWN,
+            NamedKey::Function(1) => KeyCode::F1,
+            NamedKey::Function(2) => KeyCode::F2,
+            NamedKey::Function(3) => KeyCode::F3,
+            NamedKey::Function(4) => KeyCode::F4,
+            NamedKey::Function(5) => KeyCode::F5,
+            NamedKey::Function(6) => KeyCode::F6,
+            NamedKey::Function(7) => KeyCode::F7,
+            NamedKey::Function(8) => KeyCode::F8,
+            NamedKey::Function(9) => KeyCode::F9,
+            NamedKey::Function(10) => KeyCode::F10,
+            NamedKey::Function(11) => KeyCode::F11,
+            NamedKey::Function(12) => KeyCode::F12,
+            NamedKey::Function(_) => return None,
+        })
+    }
+
+    pub(super) fn press_key(
+        key: NamedKey,
+        modifiers: &[Modifier],
+    ) -> Result<(), super::DesktopError> {
+        ensure_trusted()?;
+        let flags = modifier_flags(modifiers);
+        let down_up = |code: u16, text: Option<&str>| -> Result<(), super::DesktopError> {
+            for half in [true, false] {
+                let event =
+                    CGEvent::new_keyboard_event(event_source()?, code, half).map_err(|()| {
+                        super::DesktopError::ControlFailed {
+                            reason: "could not build key event".to_string(),
+                        }
+                    })?;
+                if !flags.is_empty() {
+                    event.set_flags(flags);
+                }
+                if let Some(characters) = text.filter(|_| half) {
+                    event.set_string(characters);
+                }
+                post(&event);
+            }
+            Ok(())
+        };
+        match key {
+            NamedKey::Char(character) => down_up(0, Some(&character.to_string())),
+            special => {
+                let code = special_keycode(special).ok_or(super::DesktopError::UnknownKey {
+                    name: format!("{special:?}"),
+                })?;
+                down_up(code, None)
+            }
+        }
+    }
+
+    pub(super) fn scroll(dx: i32, dy: i32) -> Result<(), super::DesktopError> {
+        ensure_trusted()?;
+        let event = CGEvent::new_scroll_event(event_source()?, ScrollEventUnit::LINE, 2, dy, dx, 0)
+            .map_err(|()| super::DesktopError::ControlFailed {
+                reason: "could not build scroll event".to_string(),
+            })?;
+        post(&event);
+        Ok(())
     }
 }

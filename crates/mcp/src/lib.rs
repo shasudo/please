@@ -61,6 +61,42 @@ pub struct WriteParams {
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct ScreenshotParams {}
 
+/// Parameters for `desktop_click`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ClickParams {
+    /// Target x in display points.
+    pub x: f64,
+    /// Target y in display points.
+    pub y: f64,
+    /// Which button: left (default) or right.
+    pub button: Option<String>,
+}
+
+/// Parameters for `desktop_type`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct TypeParams {
+    /// Text to type into the focused application.
+    pub text: String,
+}
+
+/// Parameters for `desktop_key`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct KeyParams {
+    /// Key name: one character, or enter, escape, tab, f1-f12, arrows...
+    pub key: String,
+    /// Modifiers held: cmd, shift, alt, ctrl.
+    pub modifiers: Option<Vec<String>>,
+}
+
+/// Parameters for `desktop_scroll`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ScrollParams {
+    /// Lines down (negative scrolls up).
+    pub dy: i32,
+    /// Lines right, defaults to 0.
+    pub dx: Option<i32>,
+}
+
 /// Parameters for `terminal_exec`.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct ExecParams {
@@ -130,6 +166,7 @@ impl PleaseMcp {
             PermissionScope::ApplicationLaunch,
             PermissionScope::TerminalExec,
             PermissionScope::DesktopCapture,
+            PermissionScope::DesktopControl,
         ])
     }
 
@@ -486,6 +523,141 @@ impl PleaseMcp {
         .to_string())
     }
 
+    /// Move to a point and click it. High risk: needs a human approval,
+    /// which MCP callers cannot mint. Verification re-reads the cursor.
+    #[tool(
+        description = "Move to a point and click it. Requires a human approval unless PLEASE_YOLO mode is on."
+    )]
+    fn desktop_click(
+        &self,
+        Parameters(request): Parameters<ClickParams>,
+    ) -> Result<String, McpError> {
+        let button = match request.button.as_deref().unwrap_or("left") {
+            "left" => please_desktop::MouseButton::Left,
+            "right" => please_desktop::MouseButton::Right,
+            other => {
+                return Err(McpError::invalid_params(
+                    format!("button must be left or right, got {other:?}"),
+                    None,
+                ));
+            }
+        };
+        let mut audit = AuditLog::new();
+        let report = self
+            .daemon
+            .click_at(
+                &Self::full_policy(),
+                &ApprovalSet::none(),
+                &mut audit,
+                "mcp",
+                request.x,
+                request.y,
+                button,
+                now_unix_secs(),
+            )
+            .map_err(Self::protocol_error)?;
+        Ok(serde_json::json!({
+            "measured_x": report.measured_x,
+            "measured_y": report.measured_y,
+            "verification": format!("{:?}", report.verification.status),
+        })
+        .to_string())
+    }
+
+    /// Type text into the focused application. High risk: needs a human
+    /// approval, which MCP callers cannot mint.
+    #[tool(
+        description = "Type text into the focused application. Requires a human approval unless PLEASE_YOLO mode is on."
+    )]
+    fn desktop_type(
+        &self,
+        Parameters(request): Parameters<TypeParams>,
+    ) -> Result<String, McpError> {
+        let mut audit = AuditLog::new();
+        let report = self
+            .daemon
+            .type_text(
+                &Self::full_policy(),
+                &ApprovalSet::none(),
+                &mut audit,
+                "mcp",
+                &request.text,
+                now_unix_secs(),
+            )
+            .map_err(Self::protocol_error)?;
+        Ok(serde_json::json!({
+            "len": report.len,
+            "verification": format!("{:?}", report.verification.status),
+        })
+        .to_string())
+    }
+
+    /// Press a key with modifiers held. High risk: needs a human approval,
+    /// which MCP callers cannot mint.
+    #[tool(
+        description = "Press a key with optional modifiers (cmd, shift, alt, ctrl). Requires a human approval unless PLEASE_YOLO mode is on."
+    )]
+    fn desktop_key(&self, Parameters(request): Parameters<KeyParams>) -> Result<String, McpError> {
+        let key = please_desktop::parse_key(&request.key)
+            .map_err(|e| McpError::invalid_params(format!("{e}"), None))?;
+        let mut modifiers = Vec::new();
+        for modifier in request.modifiers.unwrap_or_default() {
+            modifiers.push(
+                please_desktop::parse_modifier(&modifier)
+                    .map_err(|e| McpError::invalid_params(format!("{e}"), None))?,
+            );
+        }
+        let mut audit = AuditLog::new();
+        let report = self
+            .daemon
+            .press_key(
+                &Self::full_policy(),
+                &ApprovalSet::none(),
+                &mut audit,
+                "mcp",
+                key,
+                &modifiers,
+                now_unix_secs(),
+            )
+            .map_err(Self::protocol_error)?;
+        Ok(serde_json::json!({
+            "key": report.key,
+            "modifiers": report.modifiers,
+            "verification": format!("{:?}", report.verification.status),
+        })
+        .to_string())
+    }
+
+    /// Scroll lines at the cursor. High risk: needs a human approval, which
+    /// MCP callers cannot mint.
+    #[tool(
+        description = "Scroll lines at the cursor. Requires a human approval unless PLEASE_YOLO mode is on."
+    )]
+    fn desktop_scroll(
+        &self,
+        Parameters(request): Parameters<ScrollParams>,
+    ) -> Result<String, McpError> {
+        let mut audit = AuditLog::new();
+        let report = self
+            .daemon
+            .scroll(
+                &Self::full_policy(),
+                &ApprovalSet::none(),
+                &mut audit,
+                "mcp",
+                request.dx.unwrap_or(0),
+                request.dy,
+                now_unix_secs(),
+            )
+            .map_err(Self::protocol_error)?;
+        Ok(serde_json::json!({
+            "dx": report.dx,
+            "dy": report.dy,
+            "verification": format!("{:?}", report.verification.status),
+        })
+        .to_string())
+    }
+
     /// List on-screen windows with owning apps and bounds. Window titles
     /// are metadata, so scopes alone decide: no approval needed.
     #[tool(description = "List on-screen windows with owning apps and bounds.")]
@@ -584,6 +756,8 @@ mod tests {
         assert!(policy.covers(&[PermissionScope::ProcessManage]));
         assert!(policy.covers(&[PermissionScope::ApplicationLaunch]));
         assert!(policy.covers(&[PermissionScope::TerminalExec]));
+        assert!(policy.covers(&[PermissionScope::DesktopCapture]));
+        assert!(policy.covers(&[PermissionScope::DesktopControl]));
         assert!(!policy.covers(&[PermissionScope::SecurityManage]));
     }
 
@@ -661,6 +835,54 @@ mod tests {
             .desktop_screenshot(Parameters(ScreenshotParams {}))
             .unwrap_err();
         assert!(err.to_string().contains("approval"));
+    }
+
+    #[test]
+    fn control_tools_require_approval() {
+        let err = service()
+            .desktop_click(Parameters(ClickParams {
+                x: 10.0,
+                y: 10.0,
+                button: None,
+            }))
+            .unwrap_err();
+        assert!(err.to_string().contains("approval"));
+        let err = service()
+            .desktop_type(Parameters(TypeParams {
+                text: "hi".to_string(),
+            }))
+            .unwrap_err();
+        assert!(err.to_string().contains("approval"));
+        let err = service()
+            .desktop_key(Parameters(KeyParams {
+                key: "c".to_string(),
+                modifiers: Some(vec!["cmd".to_string()]),
+            }))
+            .unwrap_err();
+        assert!(err.to_string().contains("approval"));
+        let err = service()
+            .desktop_scroll(Parameters(ScrollParams { dy: 3, dx: None }))
+            .unwrap_err();
+        assert!(err.to_string().contains("approval"));
+    }
+
+    #[test]
+    fn control_tools_validate_input() {
+        let err = service()
+            .desktop_click(Parameters(ClickParams {
+                x: 10.0,
+                y: 10.0,
+                button: Some("middle".to_string()),
+            }))
+            .unwrap_err();
+        assert!(err.to_string().contains("left or right"));
+        let err = service()
+            .desktop_key(Parameters(KeyParams {
+                key: "hyper".to_string(),
+                modifiers: None,
+            }))
+            .unwrap_err();
+        assert!(err.to_string().contains("unknown key"));
     }
 
     #[test]

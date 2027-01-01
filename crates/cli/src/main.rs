@@ -165,6 +165,49 @@ enum DesktopAction {
     },
     /// List on-screen windows with owning apps and bounds.
     Windows,
+    /// Move to a point and click (needs --approve).
+    Click {
+        /// Target x in display points.
+        x: f64,
+        /// Target y in display points.
+        y: f64,
+        /// Which button: left or right.
+        #[arg(long, default_value = "left")]
+        button: String,
+        /// I, the human running this, approve this high-risk operation.
+        #[arg(long)]
+        approve: bool,
+    },
+    /// Type text into the focused application (needs --approve).
+    Type {
+        /// Words are joined with spaces, so quoting is optional.
+        text: Vec<String>,
+        /// I, the human running this, approve this high-risk operation.
+        #[arg(long)]
+        approve: bool,
+    },
+    /// Press a key with optional modifiers (needs --approve).
+    Key {
+        /// Key name: one character, or enter, escape, tab, f1-f12, arrows...
+        key: String,
+        /// Modifiers held: cmd, shift, alt, ctrl. Repeatable.
+        #[arg(long = "modifier")]
+        modifiers: Vec<String>,
+        /// I, the human running this, approve this high-risk operation.
+        #[arg(long)]
+        approve: bool,
+    },
+    /// Scroll lines at the cursor (needs --approve).
+    Scroll {
+        /// Lines down (negative scrolls up).
+        dy: i32,
+        /// Lines right (negative scrolls left).
+        #[arg(long, default_value_t = 0)]
+        dx: i32,
+        /// I, the human running this, approve this high-risk operation.
+        #[arg(long)]
+        approve: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -268,6 +311,7 @@ fn full_policy() -> AccessPolicy {
         PermissionScope::ApplicationLaunch,
         PermissionScope::TerminalExec,
         PermissionScope::DesktopCapture,
+        PermissionScope::DesktopControl,
     ])
 }
 
@@ -512,6 +556,60 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             );
         }
         Command::Desktop {
+            action:
+                DesktopAction::Click {
+                    x,
+                    y,
+                    button,
+                    approve,
+                },
+        } => {
+            let button = match button.as_str() {
+                "left" => please_desktop::MouseButton::Left,
+                "right" => please_desktop::MouseButton::Right,
+                other => anyhow::bail!("button must be left or right, got {other:?}"),
+            };
+            let approvals = human_approval("desktop.control", approve, now);
+            let report =
+                daemon.click_at(&policy, &approvals, &mut audit, "cli", x, y, button, now)?;
+            println!(
+                "clicked ({x:.0}, {y:.0}), cursor at ({:.0}, {:.0})",
+                report.measured_x, report.measured_y
+            );
+        }
+        Command::Desktop {
+            action: DesktopAction::Type { text, approve },
+        } => {
+            let text = text.join(" ");
+            let approvals = human_approval("desktop.control", approve, now);
+            let report = daemon.type_text(&policy, &approvals, &mut audit, "cli", &text, now)?;
+            println!("typed {} chars", report.len);
+        }
+        Command::Desktop {
+            action:
+                DesktopAction::Key {
+                    key,
+                    modifiers,
+                    approve,
+                },
+        } => {
+            let key = please_desktop::parse_key(&key)?;
+            let mut parsed = Vec::new();
+            for modifier in &modifiers {
+                parsed.push(please_desktop::parse_modifier(modifier)?);
+            }
+            let approvals = human_approval("desktop.control", approve, now);
+            daemon.press_key(&policy, &approvals, &mut audit, "cli", key, &parsed, now)?;
+            println!("pressed {key:?}");
+        }
+        Command::Desktop {
+            action: DesktopAction::Scroll { dy, dx, approve },
+        } => {
+            let approvals = human_approval("desktop.control", approve, now);
+            daemon.scroll(&policy, &approvals, &mut audit, "cli", dx, dy, now)?;
+            println!("scrolled ({dx}, {dy})");
+        }
+        Command::Desktop {
             action: DesktopAction::Windows,
         } => {
             let report = daemon.list_windows(&policy, &none, &mut audit, "cli", now)?;
@@ -701,6 +799,60 @@ mod tests {
     }
 
     #[test]
+    fn parses_desktop_control_commands() {
+        let cli =
+            Cli::try_parse_from(["please", "desktop", "click", "10", "20", "--approve"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Desktop {
+                action: DesktopAction::Click { approve: true, .. }
+            }
+        ));
+        let cli = Cli::try_parse_from(["please", "desktop", "type", "hello", "world"]).unwrap();
+        match cli.command {
+            Command::Desktop {
+                action: DesktopAction::Type { text, approve },
+            } => {
+                assert_eq!(text, vec!["hello".to_string(), "world".to_string()]);
+                assert!(!approve);
+            }
+            _ => panic!("wrong subcommand"),
+        }
+        let cli = Cli::try_parse_from([
+            "please",
+            "desktop",
+            "key",
+            "c",
+            "--modifier",
+            "cmd",
+            "--approve",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Desktop {
+                action:
+                    DesktopAction::Key {
+                        key,
+                        modifiers,
+                        approve,
+                    },
+            } => {
+                assert_eq!(key, "c");
+                assert_eq!(modifiers, vec!["cmd".to_string()]);
+                assert!(approve);
+            }
+            _ => panic!("wrong subcommand"),
+        }
+        let cli = Cli::try_parse_from(["please", "desktop", "scroll", "3", "--approve"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Desktop {
+                action: DesktopAction::Scroll { dy: 3, .. }
+            }
+        ));
+    }
+
+    #[test]
     fn truncate_shortens_labels() {
         assert_eq!(truncate("Code", 20), "Code");
         assert_eq!(
@@ -815,6 +967,7 @@ mod tests {
         assert!(policy.covers(&[PermissionScope::ApplicationLaunch]));
         assert!(policy.covers(&[PermissionScope::TerminalExec]));
         assert!(policy.covers(&[PermissionScope::DesktopCapture]));
+        assert!(policy.covers(&[PermissionScope::DesktopControl]));
         assert!(!policy.covers(&[PermissionScope::SecurityManage]));
     }
 

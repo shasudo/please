@@ -183,6 +183,56 @@ pub struct WindowsReport {
     pub verification: VerificationReport,
 }
 
+/// What a verified `desktop.control` click observed.
+#[derive(Debug, Clone)]
+pub struct ClickReport {
+    /// Requested point.
+    pub x: f64,
+    pub y: f64,
+    /// Cursor position measured after the click.
+    pub measured_x: f64,
+    pub measured_y: f64,
+    /// Arrival evidence.
+    pub verification: VerificationReport,
+}
+
+/// What a verified `desktop.control` typing observed.
+///
+/// Verification means the daemon posted the keystrokes to the HID event
+/// stream while accessibility-trusted. It cannot see inside the focused
+/// application, so it does not claim the text landed anywhere in
+/// particular: follow up with a screenshot when that matters.
+#[derive(Debug, Clone)]
+pub struct TypeReport {
+    /// Characters posted.
+    pub len: usize,
+    /// Posting evidence.
+    pub verification: VerificationReport,
+}
+
+/// What a verified `desktop.control` key press observed. Same
+/// post-not-land caveat as [`TypeReport`].
+#[derive(Debug, Clone)]
+pub struct KeyReport {
+    /// Key as requested.
+    pub key: String,
+    /// Modifiers held.
+    pub modifiers: Vec<String>,
+    /// Posting evidence.
+    pub verification: VerificationReport,
+}
+
+/// What a verified `desktop.control` scroll observed. Same post-not-land
+/// caveat as [`TypeReport`].
+#[derive(Debug, Clone)]
+pub struct ScrollReport {
+    /// Lines scrolled right and down.
+    pub dx: i32,
+    pub dy: i32,
+    /// Posting evidence.
+    pub verification: VerificationReport,
+}
+
 /// What a verified `filesystem.read` observed.
 #[derive(Debug, Clone)]
 pub struct FileReadReport {
@@ -290,6 +340,12 @@ impl Daemon {
                 "List on-screen windows with owning apps and bounds.",
                 vec![PermissionScope::DesktopCapture],
                 RiskLevel::Low,
+            ),
+            (
+                "desktop.control",
+                "Click, type, press keys, and scroll through the HID event stream.",
+                vec![PermissionScope::DesktopControl],
+                RiskLevel::High,
             ),
         ];
         let mut registry = CapabilityRegistry::new();
@@ -1280,6 +1336,250 @@ impl Daemon {
         })
     }
 
+    /// One passing check recording work the daemon itself performed.
+    fn posted_verification(check: &str, observed: String) -> VerificationReport {
+        VerificationReport {
+            status: VerificationStatus::Verified,
+            results: vec![CheckResult {
+                name: check.to_string(),
+                passed: true,
+                observed,
+            }],
+            elapsed_ms: 0,
+        }
+    }
+
+    /// Run `desktop.control` click end to end: authorize, click, verify, audit.
+    ///
+    /// Verification re-reads the cursor and demands it within two display
+    /// points of the target: a click that never arrived reports unverified,
+    /// never silently passes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] for denied scopes, missing approvals, a missing
+    /// accessibility grant, or a cursor that did not arrive.
+    #[allow(clippy::too_many_arguments)]
+    pub fn click_at(
+        &self,
+        policy: &AccessPolicy,
+        approvals: &ApprovalSet,
+        audit: &mut AuditLog,
+        actor: &str,
+        x: f64,
+        y: f64,
+        button: please_desktop::MouseButton,
+        now_secs: u64,
+    ) -> Result<ClickReport, ExecError> {
+        const NAME: &str = "desktop.control";
+        let mut operation = self.track_allow(
+            NAME,
+            serde_json::json!({"action": "click", "x": x, "y": y, "button": format!("{button:?}")}),
+            policy,
+            approvals,
+            audit,
+            actor,
+            now_secs,
+        )?;
+        operation.transition(OperationState::Executing, now_secs)?;
+        let (measured_x, measured_y) = match please_desktop::mouse_click(x, y, button) {
+            Ok(at) => at,
+            Err(e) => {
+                operation.transition(OperationState::Failed, now_secs)?;
+                audit.save_operation(&operation)?;
+                audit.record(actor, NAME, "failed", &e.to_string())?;
+                return Err(ExecError::Desktop(e));
+            }
+        };
+        operation.transition(OperationState::Verifying, now_secs)?;
+        let arrived = (measured_x - x).abs() <= 2.0 && (measured_y - y).abs() <= 2.0;
+        if !arrived {
+            operation.transition(OperationState::Failed, now_secs)?;
+            audit.save_operation(&operation)?;
+            audit.record(
+                actor,
+                NAME,
+                "failed",
+                &format!("cursor at ({measured_x:.0}, {measured_y:.0}), wanted ({x:.0}, {y:.0})"),
+            )?;
+            return Err(ExecError::Unverified {
+                status: VerificationStatus::Failed,
+            });
+        }
+        let verification = Self::posted_verification(
+            "cursor.arrived",
+            format!("cursor at ({measured_x:.0}, {measured_y:.0})"),
+        );
+        operation.transition(OperationState::Verified, now_secs)?;
+        audit.save_operation(&operation)?;
+        audit.record(
+            actor,
+            NAME,
+            "allow",
+            &format!("clicked ({x:.0}, {y:.0}), verified"),
+        )?;
+        Ok(ClickReport {
+            x,
+            y,
+            measured_x,
+            measured_y,
+            verification,
+        })
+    }
+
+    /// Run `desktop.control` typing end to end. The typed text never reaches
+    /// the audit trail or stored parameters — only its length does — because
+    /// keystrokes routinely carry secrets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] for denied scopes, missing approvals, or a
+    /// missing accessibility grant.
+    pub fn type_text(
+        &self,
+        policy: &AccessPolicy,
+        approvals: &ApprovalSet,
+        audit: &mut AuditLog,
+        actor: &str,
+        text: &str,
+        now_secs: u64,
+    ) -> Result<TypeReport, ExecError> {
+        const NAME: &str = "desktop.control";
+        let mut operation = self.track_allow(
+            NAME,
+            serde_json::json!({"action": "type", "len": text.chars().count()}),
+            policy,
+            approvals,
+            audit,
+            actor,
+            now_secs,
+        )?;
+        operation.transition(OperationState::Executing, now_secs)?;
+        if let Err(e) = please_desktop::type_text(text) {
+            operation.transition(OperationState::Failed, now_secs)?;
+            audit.save_operation(&operation)?;
+            audit.record(actor, NAME, "failed", &e.to_string())?;
+            return Err(ExecError::Desktop(e));
+        }
+        operation.transition(OperationState::Verifying, now_secs)?;
+        let len = text.chars().count();
+        let verification =
+            Self::posted_verification("events.posted", format!("{len} chars posted to HID tap"));
+        operation.transition(OperationState::Verified, now_secs)?;
+        audit.save_operation(&operation)?;
+        audit.record(
+            actor,
+            NAME,
+            "allow",
+            &format!("typed {len} chars, verified"),
+        )?;
+        Ok(TypeReport { len, verification })
+    }
+
+    /// Run `desktop.control` key press end to end. Key names — never key
+    /// contents — reach the audit trail.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] for denied scopes, missing approvals, or a
+    /// missing accessibility grant.
+    #[allow(clippy::too_many_arguments)]
+    pub fn press_key(
+        &self,
+        policy: &AccessPolicy,
+        approvals: &ApprovalSet,
+        audit: &mut AuditLog,
+        actor: &str,
+        key: please_desktop::NamedKey,
+        modifiers: &[please_desktop::Modifier],
+        now_secs: u64,
+    ) -> Result<KeyReport, ExecError> {
+        const NAME: &str = "desktop.control";
+        let mut operation = self.track_allow(
+            NAME,
+            serde_json::json!({"action": "key", "key": format!("{key:?}"), "modifiers": format!("{modifiers:?}")}),
+            policy,
+            approvals,
+            audit,
+            actor,
+            now_secs,
+        )?;
+        operation.transition(OperationState::Executing, now_secs)?;
+        if let Err(e) = please_desktop::press_key(key, modifiers) {
+            operation.transition(OperationState::Failed, now_secs)?;
+            audit.save_operation(&operation)?;
+            audit.record(actor, NAME, "failed", &e.to_string())?;
+            return Err(ExecError::Desktop(e));
+        }
+        operation.transition(OperationState::Verifying, now_secs)?;
+        let verification = Self::posted_verification(
+            "events.posted",
+            format!("key {key:?} with {modifiers:?} posted to HID tap"),
+        );
+        operation.transition(OperationState::Verified, now_secs)?;
+        audit.save_operation(&operation)?;
+        audit.record(actor, NAME, "allow", &format!("pressed {key:?}, verified"))?;
+        Ok(KeyReport {
+            key: format!("{key:?}"),
+            modifiers: modifiers.iter().map(|m| format!("{m:?}")).collect(),
+            verification,
+        })
+    }
+
+    /// Run `desktop.control` scroll end to end.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] for denied scopes, missing approvals, or a
+    /// missing accessibility grant.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scroll(
+        &self,
+        policy: &AccessPolicy,
+        approvals: &ApprovalSet,
+        audit: &mut AuditLog,
+        actor: &str,
+        dx: i32,
+        dy: i32,
+        now_secs: u64,
+    ) -> Result<ScrollReport, ExecError> {
+        const NAME: &str = "desktop.control";
+        let mut operation = self.track_allow(
+            NAME,
+            serde_json::json!({"action": "scroll", "dx": dx, "dy": dy}),
+            policy,
+            approvals,
+            audit,
+            actor,
+            now_secs,
+        )?;
+        operation.transition(OperationState::Executing, now_secs)?;
+        if let Err(e) = please_desktop::scroll(dx, dy) {
+            operation.transition(OperationState::Failed, now_secs)?;
+            audit.save_operation(&operation)?;
+            audit.record(actor, NAME, "failed", &e.to_string())?;
+            return Err(ExecError::Desktop(e));
+        }
+        operation.transition(OperationState::Verifying, now_secs)?;
+        let verification = Self::posted_verification(
+            "events.posted",
+            format!("scroll ({dx}, {dy}) lines posted to HID tap"),
+        );
+        operation.transition(OperationState::Verified, now_secs)?;
+        audit.save_operation(&operation)?;
+        audit.record(
+            actor,
+            NAME,
+            "allow",
+            &format!("scrolled ({dx}, {dy}), verified"),
+        )?;
+        Ok(ScrollReport {
+            dx,
+            dy,
+            verification,
+        })
+    }
+
     /// Whether this machine is a platform the daemon supports.
     #[must_use]
     pub fn platform_status(&self) -> VerificationStatus {
@@ -1310,7 +1610,7 @@ mod tests {
     #[test]
     fn ships_with_read_and_write_capabilities() {
         let daemon = Daemon::new();
-        assert_eq!(daemon.registry().len(), 11);
+        assert_eq!(daemon.registry().len(), 12);
         for name in [
             "system.info",
             "filesystem.inspect",
@@ -1323,9 +1623,91 @@ mod tests {
             "terminal.exec",
             "desktop.capture",
             "desktop.windows",
+            "desktop.control",
         ] {
             assert!(daemon.registry().get(name).is_some(), "{name} missing");
         }
+    }
+
+    fn control_policy() -> AccessPolicy {
+        AccessPolicy::new(vec![PermissionScope::DesktopControl])
+    }
+
+    fn control_approvals(now: u64) -> ApprovalSet {
+        use please_security::approval::Approval;
+        ApprovalSet::new(vec![Approval::new("desktop.control", now, 300)])
+    }
+
+    #[test]
+    fn control_ops_need_approval_before_touching_hid() {
+        // Approval gates before any event is built, so these run headless:
+        // no trust check or cursor motion is ever reached.
+        let _env = lock_env();
+        let daemon = Daemon::new();
+        let mut audit = AuditLog::new();
+        let none = ApprovalSet::none();
+        assert!(matches!(
+            daemon
+                .click_at(
+                    &control_policy(),
+                    &none,
+                    &mut audit,
+                    "cli",
+                    10.0,
+                    10.0,
+                    please_desktop::MouseButton::Left,
+                    1_000
+                )
+                .unwrap_err(),
+            ExecError::NeedsApproval
+        ));
+        assert!(matches!(
+            daemon
+                .type_text(&control_policy(), &none, &mut audit, "cli", "hi", 1_000)
+                .unwrap_err(),
+            ExecError::NeedsApproval
+        ));
+        assert!(matches!(
+            daemon
+                .press_key(
+                    &control_policy(),
+                    &none,
+                    &mut audit,
+                    "cli",
+                    please_desktop::NamedKey::Enter,
+                    &[],
+                    1_000
+                )
+                .unwrap_err(),
+            ExecError::NeedsApproval
+        ));
+        assert!(matches!(
+            daemon
+                .scroll(&control_policy(), &none, &mut audit, "cli", 0, 3, 1_000)
+                .unwrap_err(),
+            ExecError::NeedsApproval
+        ));
+    }
+
+    #[test]
+    fn control_denies_scopeless_agents_before_approval() {
+        let _env = lock_env();
+        let daemon = Daemon::new();
+        let mut audit = AuditLog::new();
+        let policy = AccessPolicy::new(vec![PermissionScope::SystemRead]);
+        let err = daemon
+            .click_at(
+                &policy,
+                &control_approvals(1_000),
+                &mut audit,
+                "cli",
+                10.0,
+                10.0,
+                please_desktop::MouseButton::Left,
+                1_000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ExecError::Denied { .. }));
     }
 
     fn desktop_policy() -> AccessPolicy {
