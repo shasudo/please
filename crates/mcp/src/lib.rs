@@ -64,6 +64,24 @@ pub struct TerminateParams {
     pub pid: u32,
 }
 
+/// Parameters for `filesystem_create_dir`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct CreateDirParams {
+    /// Directory path to create, with missing parents.
+    pub path: String,
+}
+
+/// Parameters for `application_launch`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct LaunchParams {
+    /// Application name, as shown in /Applications.
+    pub app: String,
+    /// Path to open in the application.
+    pub path: Option<String>,
+    /// Process name to verify ("Visual Studio Code" runs as `Code`).
+    pub expect_process: String,
+}
+
 /// MCP service fronting one [`Daemon`].
 #[derive(Clone)]
 pub struct PleaseMcp {
@@ -90,6 +108,7 @@ impl PleaseMcp {
             PermissionScope::ProcessRead,
             PermissionScope::FilesystemWrite,
             PermissionScope::ProcessManage,
+            PermissionScope::ApplicationLaunch,
         ])
     }
 
@@ -281,6 +300,62 @@ impl PleaseMcp {
         })
         .to_string())
     }
+
+    /// Create a directory and its missing parents. Needs a human approval,
+    /// which MCP callers cannot mint: without one the tool reports approval
+    /// is required.
+    #[tool(description = "Create a directory and its missing parents. Requires a human approval.")]
+    fn filesystem_create_dir(
+        &self,
+        Parameters(request): Parameters<CreateDirParams>,
+    ) -> Result<String, McpError> {
+        let mut audit = AuditLog::new();
+        let report = self
+            .daemon
+            .create_dir(
+                &Self::full_policy(),
+                &ApprovalSet::none(),
+                &mut audit,
+                "mcp",
+                std::path::Path::new(&request.path),
+                now_unix_secs(),
+            )
+            .map_err(Self::protocol_error)?;
+        Ok(serde_json::json!({
+            "path": report.path.display().to_string(),
+            "verification": format!("{:?}", report.verification.status),
+        })
+        .to_string())
+    }
+
+    /// Launch a macOS application. Needs a human approval, which MCP callers
+    /// cannot mint: without one the tool reports approval is required.
+    #[tool(description = "Launch a macOS application. Requires a human approval.")]
+    fn application_launch(
+        &self,
+        Parameters(request): Parameters<LaunchParams>,
+    ) -> Result<String, McpError> {
+        let mut audit = AuditLog::new();
+        let report = self
+            .daemon
+            .launch_app(
+                &Self::full_policy(),
+                &ApprovalSet::none(),
+                &mut audit,
+                "mcp",
+                &request.app,
+                request.path.as_deref().map(std::path::Path::new),
+                &request.expect_process,
+                now_unix_secs(),
+            )
+            .map_err(Self::protocol_error)?;
+        Ok(serde_json::json!({
+            "app": report.app,
+            "pids": report.pids,
+            "verification": format!("{:?}", report.verification.status),
+        })
+        .to_string())
+    }
 }
 
 #[cfg(test)]
@@ -347,6 +422,7 @@ mod tests {
         assert!(policy.covers(&[PermissionScope::ProcessRead]));
         assert!(policy.covers(&[PermissionScope::FilesystemWrite]));
         assert!(policy.covers(&[PermissionScope::ProcessManage]));
+        assert!(policy.covers(&[PermissionScope::ApplicationLaunch]));
         assert!(!policy.covers(&[PermissionScope::SecurityManage]));
     }
 
@@ -367,6 +443,21 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("approval"));
         assert!(!std::path::Path::new("/tmp/please-mcp-write.txt").exists());
+        let err = service()
+            .filesystem_create_dir(Parameters(CreateDirParams {
+                path: "/tmp/please-mcp-mkdir".to_string(),
+            }))
+            .unwrap_err();
+        assert!(err.to_string().contains("approval"));
+        assert!(!std::path::Path::new("/tmp/please-mcp-mkdir").exists());
+        let err = service()
+            .application_launch(Parameters(LaunchParams {
+                app: "TextEdit".to_string(),
+                path: None,
+                expect_process: "TextEdit".to_string(),
+            }))
+            .unwrap_err();
+        assert!(err.to_string().contains("approval"));
     }
 
     #[test]

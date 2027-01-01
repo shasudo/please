@@ -56,6 +56,9 @@ pub enum ExecError {
     /// Termination signalling failed.
     #[error(transparent)]
     Terminate(#[from] please_process::TerminateError),
+    /// Launching the application failed.
+    #[error("launch failed: {reason}")]
+    Launch { reason: String },
     /// Post-execution checks did not verify the outcome.
     #[error("unverified outcome: {status:?}")]
     Unverified { status: VerificationStatus },
@@ -102,6 +105,26 @@ pub struct TerminateReport {
     pub verification: VerificationReport,
 }
 
+/// What a verified `filesystem.create-dir` observed.
+#[derive(Debug, Clone)]
+pub struct CreateDirReport {
+    /// Canonical path that was created.
+    pub path: std::path::PathBuf,
+    /// Existence re-observation evidence.
+    pub verification: VerificationReport,
+}
+
+/// What a verified `application.launch` observed.
+#[derive(Debug, Clone)]
+pub struct LaunchReport {
+    /// Application name as requested.
+    pub app: String,
+    /// Pids matching the application after launch.
+    pub pids: Vec<u32>,
+    /// Appearance re-observation evidence.
+    pub verification: VerificationReport,
+}
+
 /// What a verified `filesystem.read` observed.
 #[derive(Debug, Clone)]
 pub struct FileReadReport {
@@ -123,6 +146,12 @@ pub const TERMINATE_TIMEOUT_MS: u64 = 5_000;
 
 /// Delay between absence polls.
 pub const TERMINATE_POLL_MS: u64 = 100;
+
+/// How long launch verification polls for the application to appear.
+pub const LAUNCH_TIMEOUT_MS: u64 = 10_000;
+
+/// Delay between appearance polls.
+pub const LAUNCH_POLL_MS: u64 = 200;
 
 /// The local daemon: registry owner and request router.
 #[derive(Debug)]
@@ -173,6 +202,18 @@ impl Daemon {
                 "Terminate a process with SIGTERM.",
                 vec![PermissionScope::ProcessManage],
                 RiskLevel::High,
+            ),
+            (
+                "filesystem.create-dir",
+                "Create a directory and its missing parents.",
+                vec![PermissionScope::FilesystemWrite],
+                RiskLevel::Medium,
+            ),
+            (
+                "application.launch",
+                "Launch a macOS application, optionally opening a path.",
+                vec![PermissionScope::ApplicationLaunch],
+                RiskLevel::Medium,
             ),
         ];
         let mut registry = CapabilityRegistry::new();
@@ -725,6 +766,195 @@ impl Daemon {
         Ok(TerminateReport { pid, verification })
     }
 
+    /// Run `filesystem.create-dir` end to end: authorize, create, verify.
+    ///
+    /// Medium risk: creating directories reshapes the filesystem, so an
+    /// explicit, unexpired approval is mandatory. Verification re-reads the
+    /// directory's metadata through an independent check.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] for denied or unapproved scopes, filesystem
+    /// failures, or a failed re-observation.
+    pub fn create_dir(
+        &self,
+        policy: &AccessPolicy,
+        approvals: &ApprovalSet,
+        audit: &mut AuditLog,
+        actor: &str,
+        path: &std::path::Path,
+        now_secs: u64,
+    ) -> Result<CreateDirReport, ExecError> {
+        const NAME: &str = "filesystem.create-dir";
+        let mut operation = self.track_allow(
+            NAME,
+            serde_json::json!({"path": path}),
+            policy,
+            approvals,
+            audit,
+            actor,
+            now_secs,
+        )?;
+        operation.transition(OperationState::Executing, now_secs)?;
+        let canonical = match please_fs::create_dir(path) {
+            Ok(canonical) => canonical,
+            Err(e) => {
+                operation.transition(OperationState::Failed, now_secs)?;
+                audit.save_operation(&operation)?;
+                audit.record(actor, NAME, "failed", &e.to_string())?;
+                return Err(ExecError::Fs(e));
+            }
+        };
+
+        operation.transition(OperationState::Verifying, now_secs)?;
+        let exists = PathExists::new(&canonical);
+        let checks: [&dyn Check; 1] = [&exists];
+        let verification = self.verify(&checks, VERIFY_TIMEOUT_MS);
+        if verification.status != VerificationStatus::Verified {
+            operation.transition(OperationState::Failed, now_secs)?;
+            audit.save_operation(&operation)?;
+            audit.record(
+                actor,
+                NAME,
+                "failed",
+                &format!("verification: {:?}", verification.status),
+            )?;
+            return Err(ExecError::Unverified {
+                status: verification.status,
+            });
+        }
+        operation.transition(OperationState::Verified, now_secs)?;
+        audit.save_operation(&operation)?;
+        audit.record(
+            actor,
+            NAME,
+            "allow",
+            &format!("created {}, verified", canonical.display()),
+        )?;
+        Ok(CreateDirReport {
+            path: canonical,
+            verification,
+        })
+    }
+
+    /// Run `application.launch` end to end: authorize, open, verify.
+    ///
+    /// Medium risk: launching apps changes desktop state, so approval is
+    /// mandatory. Execution shells out to macOS `open`; verification polls
+    /// for a live process matching `expect_process`, because a zero exit
+    /// from `open` only proves the request was handed off.
+    ///
+    /// The expected process name is explicit because bundle names and
+    /// process names disagree: "Visual Studio Code" runs as `Code`.
+    /// Guessing from the bundle name would manufacture false failures.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] for denied or unapproved scopes, launch
+    /// failures, or when no matching process appears within the timeout.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_app(
+        &self,
+        policy: &AccessPolicy,
+        approvals: &ApprovalSet,
+        audit: &mut AuditLog,
+        actor: &str,
+        app: &str,
+        open_path: Option<&std::path::Path>,
+        expect_process: &str,
+        now_secs: u64,
+    ) -> Result<LaunchReport, ExecError> {
+        const NAME: &str = "application.launch";
+        let mut operation = self.track_allow(
+            NAME,
+            serde_json::json!({"app": app, "path": open_path, "expect": expect_process}),
+            policy,
+            approvals,
+            audit,
+            actor,
+            now_secs,
+        )?;
+        operation.transition(OperationState::Executing, now_secs)?;
+        let mut command = std::process::Command::new("open");
+        command.arg("-a").arg(app);
+        if let Some(path) = open_path {
+            command.arg(path);
+        }
+        match command.status() {
+            Ok(status) if status.success() => {}
+            Ok(status) => {
+                operation.transition(OperationState::Failed, now_secs)?;
+                audit.save_operation(&operation)?;
+                let reason = format!("open exited with {status}");
+                audit.record(actor, NAME, "failed", &reason)?;
+                return Err(ExecError::Launch { reason });
+            }
+            Err(e) => {
+                operation.transition(OperationState::Failed, now_secs)?;
+                audit.save_operation(&operation)?;
+                audit.record(actor, NAME, "failed", &e.to_string())?;
+                return Err(ExecError::Launch {
+                    reason: e.to_string(),
+                });
+            }
+        }
+
+        operation.transition(OperationState::Verifying, now_secs)?;
+        let started = Instant::now();
+        let pids = loop {
+            let matches = please_process::find_by_name(expect_process);
+            if !matches.is_empty() || started.elapsed() >= Duration::from_millis(LAUNCH_TIMEOUT_MS)
+            {
+                break matches.into_iter().map(|p| p.pid).collect::<Vec<_>>();
+            }
+            std::thread::sleep(Duration::from_millis(LAUNCH_POLL_MS));
+        };
+        if pids.is_empty() {
+            operation.transition(OperationState::Failed, now_secs)?;
+            audit.save_operation(&operation)?;
+            audit.record(
+                actor,
+                NAME,
+                "failed",
+                &format!("no live process matched {expect_process:?} after launch"),
+            )?;
+            return Err(ExecError::Unverified {
+                status: VerificationStatus::VerificationTimeout,
+            });
+        }
+        // Re-observing the matched pids through the evidence framework keeps
+        // one honest vocabulary for every verification in the daemon.
+        let present = ProcessPresent::new(pids[0]);
+        let checks: [&dyn Check; 1] = [&present];
+        let verification = self.verify(&checks, VERIFY_TIMEOUT_MS);
+        if verification.status != VerificationStatus::Verified {
+            operation.transition(OperationState::Failed, now_secs)?;
+            audit.save_operation(&operation)?;
+            audit.record(
+                actor,
+                NAME,
+                "failed",
+                &format!("verification: {:?}", verification.status),
+            )?;
+            return Err(ExecError::Unverified {
+                status: verification.status,
+            });
+        }
+        operation.transition(OperationState::Verified, now_secs)?;
+        audit.save_operation(&operation)?;
+        audit.record(
+            actor,
+            NAME,
+            "allow",
+            &format!("launched {app}, verified {} process(es)", pids.len()),
+        )?;
+        Ok(LaunchReport {
+            app: app.to_string(),
+            pids,
+            verification,
+        })
+    }
+
     /// Whether this machine is a platform the daemon supports.
     #[must_use]
     pub fn platform_status(&self) -> VerificationStatus {
@@ -755,7 +985,7 @@ mod tests {
     #[test]
     fn ships_with_read_and_write_capabilities() {
         let daemon = Daemon::new();
-        assert_eq!(daemon.registry().len(), 6);
+        assert_eq!(daemon.registry().len(), 8);
         for name in [
             "system.info",
             "filesystem.inspect",
@@ -763,6 +993,8 @@ mod tests {
             "process.read",
             "filesystem.write",
             "process.manage",
+            "filesystem.create-dir",
+            "application.launch",
         ] {
             assert!(daemon.registry().get(name).is_some(), "{name} missing");
         }
@@ -911,6 +1143,77 @@ mod tests {
         }
         std::fs::remove_file(&file).unwrap();
         std::fs::remove_file(&db).unwrap();
+    }
+
+    #[test]
+    fn create_dir_needs_approval_then_verifies() {
+        use please_core::VerificationStatus;
+        let daemon = Daemon::new();
+        let dir = std::env::temp_dir().join(format!("please-mkdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut audit = AuditLog::new();
+        let policy = AccessPolicy::new(vec![PermissionScope::FilesystemWrite]);
+        let err = daemon
+            .create_dir(
+                &policy,
+                &ApprovalSet::none(),
+                &mut audit,
+                "agent-a",
+                &dir,
+                1_000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ExecError::NeedsApproval));
+        assert!(!dir.exists());
+        let approvals = ApprovalSet::new(vec![please_security::approval::Approval::new(
+            "filesystem.create-dir",
+            1_000,
+            300,
+        )]);
+        let report = daemon
+            .create_dir(&policy, &approvals, &mut audit, "agent-a", &dir, 1_000)
+            .unwrap();
+        assert!(report.path.is_dir());
+        assert_eq!(report.verification.status, VerificationStatus::Verified);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn launch_needs_approval_and_rejects_unknown_apps() {
+        let daemon = Daemon::new();
+        let mut audit = AuditLog::new();
+        let policy = AccessPolicy::new(vec![PermissionScope::ApplicationLaunch]);
+        let err = daemon
+            .launch_app(
+                &policy,
+                &ApprovalSet::none(),
+                &mut audit,
+                "agent-a",
+                "No Such App XYZ",
+                None,
+                "No Such Process XYZ",
+                1_000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ExecError::NeedsApproval));
+        let approvals = ApprovalSet::new(vec![please_security::approval::Approval::new(
+            "application.launch",
+            1_000,
+            300,
+        )]);
+        let err = daemon
+            .launch_app(
+                &policy,
+                &approvals,
+                &mut audit,
+                "agent-a",
+                "No Such App XYZ",
+                None,
+                "No Such Process XYZ",
+                1_000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ExecError::Launch { .. }));
     }
 
     #[test]

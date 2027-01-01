@@ -48,6 +48,11 @@ enum Command {
         #[command(subcommand)]
         action: ProcessAction,
     },
+    /// Application control.
+    App {
+        #[command(subcommand)]
+        action: AppAction,
+    },
     /// Stored operation history. Needs --audit-db: the file that holds them.
     Operations {
         #[command(subcommand)]
@@ -75,6 +80,24 @@ enum ProcessAction {
         /// Process id to terminate.
         pid: u32,
         /// I, the human running this, approve this high-risk operation.
+        #[arg(long)]
+        approve: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum AppAction {
+    /// Launch a macOS application, optionally opening a path (needs --approve).
+    Launch {
+        /// Application name, as shown in /Applications.
+        app: String,
+        /// Path to open in the application.
+        path: Option<PathBuf>,
+        /// Process name to verify, since bundles and processes disagree
+        /// ("Visual Studio Code" runs as `Code`).
+        #[arg(long)]
+        expect: String,
+        /// I, the human running this, approve this medium-risk operation.
         #[arg(long)]
         approve: bool,
     },
@@ -110,6 +133,14 @@ enum FsAction {
         /// Maximum bytes to write.
         #[arg(long, default_value_t = DEFAULT_WRITE_LIMIT_BYTES)]
         limit_bytes: u64,
+        /// I, the human running this, approve this medium-risk operation.
+        #[arg(long)]
+        approve: bool,
+    },
+    /// Create a directory and its missing parents (needs --approve).
+    Mkdir {
+        /// Path to create.
+        path: PathBuf,
         /// I, the human running this, approve this medium-risk operation.
         #[arg(long)]
         approve: bool,
@@ -156,6 +187,7 @@ fn full_policy() -> AccessPolicy {
         PermissionScope::ProcessRead,
         PermissionScope::FilesystemWrite,
         PermissionScope::ProcessManage,
+        PermissionScope::ApplicationLaunch,
     ])
 }
 
@@ -257,6 +289,35 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 report.pid, report.verification.status
             );
         }
+        Command::Fs {
+            action: FsAction::Mkdir { path, approve },
+        } => {
+            let approvals = human_approval("filesystem.create-dir", approve, now);
+            let report = daemon.create_dir(&policy, &approvals, &mut audit, "cli", &path, now)?;
+            println!("created {}", report.path.display());
+        }
+        Command::App {
+            action:
+                AppAction::Launch {
+                    app,
+                    path,
+                    expect,
+                    approve,
+                },
+        } => {
+            let approvals = human_approval("application.launch", approve, now);
+            let report = daemon.launch_app(
+                &policy,
+                &approvals,
+                &mut audit,
+                "cli",
+                &app,
+                path.as_deref(),
+                &expect,
+                now,
+            )?;
+            println!("launched {app}, pids: {:?}", report.pids);
+        }
         Command::Operations {
             action: OperationAction::List,
         } => {
@@ -334,6 +395,45 @@ mod tests {
     }
 
     #[test]
+    fn parses_mkdir_and_app_launch() {
+        let cli = Cli::try_parse_from(["please", "fs", "mkdir", "/tmp/x", "--approve"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Fs {
+                action: FsAction::Mkdir { approve: true, .. }
+            }
+        ));
+        let cli = Cli::try_parse_from([
+            "please",
+            "app",
+            "launch",
+            "TextEdit",
+            "/tmp/a.txt",
+            "--expect",
+            "TextEdit",
+            "--approve",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::App {
+                action:
+                    AppAction::Launch {
+                        app,
+                        path,
+                        expect,
+                        approve,
+                    },
+            } => {
+                assert_eq!(app, "TextEdit");
+                assert_eq!(path, Some(PathBuf::from("/tmp/a.txt")));
+                assert_eq!(expect, "TextEdit");
+                assert!(approve);
+            }
+            _ => panic!("wrong subcommand"),
+        }
+    }
+
+    #[test]
     fn parses_process_commands() {
         let cli = Cli::try_parse_from(["please", "process", "list"]).unwrap();
         assert!(matches!(
@@ -397,6 +497,7 @@ mod tests {
         assert!(policy.covers(&[PermissionScope::ProcessRead]));
         assert!(policy.covers(&[PermissionScope::FilesystemWrite]));
         assert!(policy.covers(&[PermissionScope::ProcessManage]));
+        assert!(policy.covers(&[PermissionScope::ApplicationLaunch]));
         assert!(!policy.covers(&[PermissionScope::SecurityManage]));
     }
 

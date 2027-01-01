@@ -92,6 +92,19 @@ pub fn inspect_process(pid: u32) -> Option<ProcessInfo> {
         .map(ProcessInfo::from)
 }
 
+/// Live processes whose name contains `query`, case-insensitively, sorted by
+/// pid. Used to confirm an expected application actually started.
+#[must_use]
+pub fn find_by_name(query: &str) -> Vec<ProcessInfo> {
+    let needle = query.to_lowercase();
+    let mut matches: Vec<ProcessInfo> = list_processes()
+        .into_iter()
+        .filter(|p| p.name.to_lowercase().contains(&needle))
+        .collect();
+    matches.sort_by_key(|p| p.pid);
+    matches
+}
+
 /// Outcome of asking the OS to terminate a process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminateOutcome {
@@ -242,6 +255,16 @@ mod tests {
         );
         let _ = child.wait();
         assert!(ProcessAbsent::new(pid).run().passed);
+    }
+
+    #[test]
+    fn finds_own_process_by_name_fragment() {
+        let own = std::process::id();
+        let info = inspect_process(own).unwrap();
+        let fragment: String = info.name.chars().take(4).collect();
+        let found = find_by_name(&fragment);
+        assert!(found.iter().any(|p| p.pid == own));
+        assert!(find_by_name("definitely-not-a-real-process-xyz").is_empty());
     }
 
     #[test]

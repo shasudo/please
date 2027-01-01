@@ -145,6 +145,28 @@ pub fn write_text_default(path: &Path, content: &str) -> Result<u64, FsError> {
     write_text(path, content, DEFAULT_WRITE_LIMIT_BYTES)
 }
 
+/// Create a directory and its missing parents, like `mkdir -p`.
+///
+/// Idempotent: an existing directory is success, not an error. This is the
+/// intentional way to create directories; [`write_text`] never does it
+/// implicitly. Returns the canonical path.
+///
+/// # Errors
+///
+/// Returns [`FsError`] when creation fails or a non-directory blocks the way.
+pub fn create_dir(path: &Path) -> Result<PathBuf, FsError> {
+    std::fs::create_dir_all(path).map_err(|e| map_io(path, e))?;
+    let canonical = canonicalize(path)?;
+    if canonical.is_dir() {
+        Ok(canonical)
+    } else {
+        Err(FsError::Io {
+            path: display(&canonical),
+            reason: "exists and is not a directory".to_string(),
+        })
+    }
+}
+
 /// Canonicalize, mapping "missing" to [`FsError::NotFound`].
 fn canonicalize(path: &Path) -> Result<PathBuf, FsError> {
     std::fs::canonicalize(path).map_err(|e| match e.kind() {
@@ -274,6 +296,23 @@ mod tests {
     fn write_without_parent_fails() {
         let err = write_text(&scratch("absent").join("x.txt"), "hi", 100).unwrap_err();
         assert!(matches!(err, FsError::NotFound { .. }));
+    }
+
+    #[test]
+    fn creates_nested_dirs_idempotently() {
+        let dir = scratch("mkdir").join("a").join("b");
+        let canonical = create_dir(&dir).unwrap();
+        assert!(canonical.is_dir());
+        assert_eq!(create_dir(&dir).unwrap(), canonical);
+        std::fs::remove_dir_all(scratch("mkdir")).unwrap();
+    }
+
+    #[test]
+    fn create_dir_fails_where_a_file_blocks() {
+        let file = scratch("blocker.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert!(create_dir(&file).is_err());
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]

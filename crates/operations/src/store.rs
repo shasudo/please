@@ -19,9 +19,14 @@ pub enum OperationStoreError {
 }
 
 /// One stored operation: everything needed to audit it later.
+///
+/// `id` is the database row: storage identity. `op_id` is the operation's
+/// own in-process identifier, which restarts per process and must never key
+/// storage, or separate runs would overwrite each other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredOperation {
     pub id: u64,
+    pub op_id: u64,
     pub capability: String,
     pub params: serde_json::Value,
     pub actor: String,
@@ -36,7 +41,8 @@ impl StoredOperation {
     #[must_use]
     pub fn from_operation(operation: &Operation) -> Self {
         Self {
-            id: operation.id().0,
+            id: 0,
+            op_id: operation.id().0,
             capability: operation.capability().to_string(),
             params: operation.params().clone(),
             actor: operation.actor().to_string(),
@@ -59,7 +65,8 @@ impl StoredOperation {
 pub fn ensure_schema(connection: &rusqlite::Connection) -> Result<(), OperationStoreError> {
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS operations (
-             id INTEGER PRIMARY KEY,
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             op_id INTEGER NOT NULL,
              capability TEXT NOT NULL,
              params TEXT NOT NULL,
              actor TEXT NOT NULL,
@@ -72,7 +79,8 @@ pub fn ensure_schema(connection: &rusqlite::Connection) -> Result<(), OperationS
     Ok(())
 }
 
-/// Insert or replace one operation record, keyed by operation id.
+/// Append one operation record. Every call inserts a new row: re-saving the
+/// same operation records its latest state without erasing history.
 pub fn save_operation(
     connection: &rusqlite::Connection,
     operation: &Operation,
@@ -89,11 +97,11 @@ pub fn save_operation(
             reason: e.to_string(),
         })?;
     connection.execute(
-        "INSERT OR REPLACE INTO operations
-         (id, capability, params, actor, state, created_at, updated_at, history)
+        "INSERT INTO operations
+         (op_id, capability, params, actor, state, created_at, updated_at, history)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         rusqlite::params![
-            record.id as i64,
+            record.op_id as i64,
             record.capability,
             params,
             record.actor,
@@ -111,27 +119,28 @@ pub fn load_operations(
     connection: &rusqlite::Connection,
 ) -> Result<Vec<StoredOperation>, OperationStoreError> {
     let mut statement = connection.prepare(
-        "SELECT id, capability, params, actor, state, created_at, updated_at, history
+        "SELECT id, op_id, capability, params, actor, state, created_at, updated_at, history
          FROM operations ORDER BY id ASC",
     )?;
     let rows = statement.query_map([], |row| {
         let id: i64 = row.get(0)?;
-        let params_text: String = row.get(2)?;
+        let params_text: String = row.get(3)?;
         let params: serde_json::Value = serde_json::from_str(&params_text).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
+            rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(e))
         })?;
-        let history_text: String = row.get(7)?;
+        let history_text: String = row.get(8)?;
         let history: Vec<Transition> = serde_json::from_str(&history_text).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(e))
+            rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(e))
         })?;
         Ok(StoredOperation {
             id: id as u64,
-            capability: row.get(1)?,
+            op_id: row.get::<_, i64>(1)? as u64,
+            capability: row.get(2)?,
             params,
-            actor: row.get(3)?,
-            state: row.get(4)?,
-            created_at: row.get::<_, i64>(5)? as u64,
-            updated_at: row.get::<_, i64>(6)? as u64,
+            actor: row.get(4)?,
+            state: row.get(5)?,
+            created_at: row.get::<_, i64>(6)? as u64,
+            updated_at: row.get::<_, i64>(7)? as u64,
             history,
         })
     })?;
@@ -182,7 +191,7 @@ mod tests {
         save_operation(&connection, &operation).unwrap();
         let loaded = load_operations(&connection).unwrap();
         assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].id, 7);
+        assert_eq!(loaded[0].op_id, 7);
         assert_eq!(loaded[0].capability, "filesystem.read");
         assert_eq!(loaded[0].state, "verified");
         assert_eq!(loaded[0].state_enum(), Some(OperationState::Verified));
@@ -191,11 +200,15 @@ mod tests {
     }
 
     #[test]
-    fn save_replaces_same_id() {
+    fn saves_append_with_database_row_ids() {
         let connection = memory_db();
         save_operation(&connection, &walked_operation()).unwrap();
         save_operation(&connection, &walked_operation()).unwrap();
-        assert_eq!(load_operations(&connection).unwrap().len(), 1);
+        let loaded = load_operations(&connection).unwrap();
+        // Same operation twice: two rows, distinct storage ids, same op id.
+        assert_eq!(loaded.len(), 2);
+        assert_ne!(loaded[0].id, loaded[1].id);
+        assert_eq!(loaded[0].op_id, loaded[1].op_id);
     }
 
     #[test]

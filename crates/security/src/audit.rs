@@ -332,7 +332,7 @@ mod tests {
             let audit = AuditLog::open_persistent(&path).unwrap();
             let operations = audit.load_operations().unwrap();
             assert_eq!(operations.len(), 1);
-            assert_eq!(operations[0].id, 3);
+            assert_eq!(operations[0].op_id, 3);
             assert_eq!(operations[0].history.len(), 6);
         }
         std::fs::remove_file(&path).unwrap();
