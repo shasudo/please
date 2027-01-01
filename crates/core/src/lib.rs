@@ -1,6 +1,8 @@
 //! PLEASE core contracts: operations, permissions, verification statuses.
 //! Phase 1 will grow this into the capability registry and operation lifecycle.
 
+pub mod system;
+
 /// Risk level for an operation, from the product spec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RiskLevel {
